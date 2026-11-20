@@ -21,6 +21,9 @@ export function useProfileForm(
   const [editStageName, setEditStageName] = useState('')
   const [editSlug, setEditSlug] = useState('')
   const [editBio, setEditBio] = useState('')
+  const [editCountry, setEditCountry] = useState('')
+  const [editState, setEditState] = useState('')
+  const [editCity, setEditCity] = useState('')
   const [editInstagram, setEditInstagram] = useState('')
   const [editWebsite, setEditWebsite] = useState('')
   const [editSpotify, setEditSpotify] = useState('')
@@ -135,6 +138,9 @@ export function useProfileForm(
         stageName: editStageName.trim() || undefined,
         slug: editSlug.trim() ? slugifyText(editSlug) : undefined,
         bio: editBio.trim() || null,
+        country: editCountry.trim() || null,
+        state: editState.trim() || null,
+        city: editCity.trim() || null,
         socialLinks,
       })
 
@@ -241,6 +247,9 @@ export function useProfileForm(
       editStageName.trim() !== artistProfile.stageName.trim() ||
       editSlug.trim() !== artistProfile.slug.trim() ||
       editBio.trim() !== (artistProfile.bio || '').trim() ||
+      editCountry.trim() !== (artistProfile.country || '').trim() ||
+      editState.trim() !== (artistProfile.state || '').trim() ||
+      editCity.trim() !== (artistProfile.city || '').trim() ||
       editInstagram.trim() !== (artistProfile.socialLinks?.instagram || '').trim() ||
       editWebsite.trim() !== (artistProfile.socialLinks?.website || '').trim() ||
       editSpotify.trim() !== (artistProfile.socialLinks?.spotify || '').trim()
@@ -250,6 +259,9 @@ export function useProfileForm(
     editStageName,
     editSlug,
     editBio,
+    editCountry,
+    editState,
+    editCity,
     editInstagram,
     editWebsite,
     editSpotify,
@@ -261,6 +273,9 @@ export function useProfileForm(
     setEditStageName(artistProfile.stageName)
     setEditSlug(artistProfile.slug)
     setEditBio(artistProfile.bio || '')
+    setEditCountry(artistProfile.country || '')
+    setEditState(artistProfile.state || '')
+    setEditCity(artistProfile.city || '')
     setEditInstagram(artistProfile.socialLinks?.instagram || '')
     setEditWebsite(artistProfile.socialLinks?.website || '')
     setEditSpotify(artistProfile.socialLinks?.spotify || '')
@@ -271,6 +286,9 @@ export function useProfileForm(
     setEditStageName(artist.stageName)
     setEditSlug(artist.slug)
     setEditBio(artist.bio || '')
+    setEditCountry(artist.country || '')
+    setEditState(artist.state || '')
+    setEditCity(artist.city || '')
     setEditInstagram(artist.socialLinks?.instagram || '')
     setEditWebsite(artist.socialLinks?.website || '')
     setEditSpotify(artist.socialLinks?.spotify || '')
@@ -299,6 +317,12 @@ export function useProfileForm(
     setEditSlug,
     editBio,
     setEditBio,
+    editCountry,
+    setEditCountry,
+    editState,
+    setEditState,
+    editCity,
+    setEditCity,
     editInstagram,
     setEditInstagram,
     editWebsite,

@@ -1,5 +1,5 @@
 {
-  "name": "groovy-project",
+  "name": "groovy",
   "version": "2.0.0",
   "private": true,
   "scripts": {
@@ -10,9 +10,5 @@
     "dev:all": "bun run --parallel dev:server dev:jam dev:media-worker",
     "infra:up": "podman compose -f docker-compose.dev.yml up -d",
     "infra:down": "podman compose -f docker-compose.dev.yml down"
-  },
-  "devDependencies": {
-    "typescript": "^7.0.2",
-    "vite-plugin-node-polyfills": "^0.2.0"
   }
 }

@@ -111,6 +111,9 @@ export class ArtistsService {
           stageName: input.stageName,
           slug: finalSlug,
           bio: input.bio ?? null,
+          country: input.country ? input.country.trim().toLowerCase() : null,
+          state: input.state ? input.state.trim().toLowerCase() : null,
+          city: input.city ? input.city.trim().toLowerCase() : null,
           socialLinks: input.socialLinks ?? {},
           verified: false,
           verificationStatus: "NONE",
@@ -184,6 +187,9 @@ export class ArtistsService {
         stageName: artistProfiles.stageName,
         slug: artistProfiles.slug,
         bio: artistProfiles.bio,
+        country: artistProfiles.country,
+        state: artistProfiles.state,
+        city: artistProfiles.city,
         bannerUrl: artistProfiles.bannerUrl,
         avatarUrl: artistProfiles.avatarUrl,
         verified: artistProfiles.verified,
@@ -465,6 +471,15 @@ export class ArtistsService {
         ...(input.stageName ? { stageName: input.stageName } : {}),
         slug: updatedSlug,
         ...(input.bio !== undefined ? { bio: input.bio } : {}),
+        ...(input.country !== undefined
+          ? { country: input.country ? input.country.trim().toLowerCase() : null }
+          : {}),
+        ...(input.state !== undefined
+          ? { state: input.state ? input.state.trim().toLowerCase() : null }
+          : {}),
+        ...(input.city !== undefined
+          ? { city: input.city ? input.city.trim().toLowerCase() : null }
+          : {}),
         ...(input.bannerUrl !== undefined ? { bannerUrl: input.bannerUrl } : {}),
         ...(input.avatarUrl !== undefined ? { avatarUrl: input.avatarUrl } : {}),
         ...(input.socialLinks ? { socialLinks: input.socialLinks } : {}),
@@ -824,6 +839,9 @@ export class ArtistsService {
         stageName: artistProfiles.stageName,
         slug: artistProfiles.slug,
         bio: artistProfiles.bio,
+        country: artistProfiles.country,
+        state: artistProfiles.state,
+        city: artistProfiles.city,
         bannerUrl: artistProfiles.bannerUrl,
         avatarUrl: artistProfiles.avatarUrl,
         verified: artistProfiles.verified,

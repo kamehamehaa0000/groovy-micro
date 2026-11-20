@@ -28,6 +28,9 @@ export const artistProfiles = pgTable(
     bio: text("bio"),
     bannerUrl: text("banner_url"),
     avatarUrl: text("avatar_url"),
+    country: varchar("country", { length: 100 }),
+    state: varchar("state", { length: 100 }),
+    city: varchar("city", { length: 100 }),
     verified: boolean("verified").notNull().default(false),
     verificationStatus: varchar("verification_status", { length: 20 })
       .notNull()

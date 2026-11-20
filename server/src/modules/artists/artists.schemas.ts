@@ -19,6 +19,24 @@ export const createArtistSchema = z.object({
     .string()
     .max(5000, "Bio cannot exceed 5000 characters")
     .optional(),
+  country: z
+    .string()
+    .min(1, "Country must be at least 1 character")
+    .max(100, "Country cannot exceed 100 characters")
+    .trim()
+    .optional(),
+  state: z
+    .string()
+    .min(1, "State must be at least 1 character")
+    .max(100, "State cannot exceed 100 characters")
+    .trim()
+    .optional(),
+  city: z
+    .string()
+    .min(1, "City must be at least 1 character")
+    .max(100, "City cannot exceed 100 characters")
+    .trim()
+    .optional(),
   socialLinks: z
     .record(z.string().url("Invalid social media URL"))
     .optional(),
@@ -43,6 +61,27 @@ export const updateArtistSchema = z.object({
   bio: z
     .string()
     .max(5000, "Bio cannot exceed 5000 characters")
+    .nullable()
+    .optional(),
+  country: z
+    .string()
+    .min(1, "Country must be at least 1 character")
+    .max(100, "Country cannot exceed 100 characters")
+    .trim()
+    .nullable()
+    .optional(),
+  state: z
+    .string()
+    .min(1, "State must be at least 1 character")
+    .max(100, "State cannot exceed 100 characters")
+    .trim()
+    .nullable()
+    .optional(),
+  city: z
+    .string()
+    .min(1, "City must be at least 1 character")
+    .max(100, "City cannot exceed 100 characters")
+    .trim()
     .nullable()
     .optional(),
   bannerUrl: z

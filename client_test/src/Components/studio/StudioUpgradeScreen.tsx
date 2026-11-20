@@ -25,6 +25,9 @@ export function StudioUpgradeScreen({
   const [stageName, setStageName] = useState('')
   const [customSlug, setCustomSlug] = useState('')
   const [bio, setBio] = useState('')
+  const [country, setCountry] = useState('')
+  const [state, setState] = useState('')
+  const [city, setCity] = useState('')
   const [instagram, setInstagram] = useState('')
   const [website, setWebsite] = useState('')
   const [spotify, setSpotify] = useState('')
@@ -38,6 +41,18 @@ export function StudioUpgradeScreen({
     e.preventDefault()
     if (!stageName.trim()) {
       notify.error('Please provide a stage name')
+      return
+    }
+    if (!country.trim()) {
+      notify.error('Please provide a country')
+      return
+    }
+    if (!state.trim()) {
+      notify.error('Please provide a state / province')
+      return
+    }
+    if (!city.trim()) {
+      notify.error('Please provide a city')
       return
     }
 
@@ -54,6 +69,9 @@ export function StudioUpgradeScreen({
         stageName: stageName.trim(),
         slug: customSlug.trim() ? slugifyText(customSlug) : undefined,
         bio: bio.trim() || undefined,
+        country: country.trim(),
+        state: state.trim(),
+        city: city.trim(),
         socialLinks:
           Object.keys(socialLinks).length > 0 ? socialLinks : undefined,
       })
@@ -147,6 +165,64 @@ export function StudioUpgradeScreen({
               className="font-sans text-caption leading-relaxed  bg-background border-none rounded-lg"
             />
           </Field>
+
+          <div className="pt-4 border-t border-border">
+            <Eyebrow className="block mb-3">
+              Origin &amp; Location
+            </Eyebrow>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <Field
+                label={
+                  <span>
+                    Country <span className="text-destructive">*</span>
+                  </span>
+                }
+              >
+                <Input
+                  type="text"
+                  required
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value)}
+                  placeholder="e.g. France, United States"
+                  className="font-sans text-caption bg-background border-none rounded-lg"
+                />
+              </Field>
+
+              <Field
+                label={
+                  <span>
+                    State / Province <span className="text-destructive">*</span>
+                  </span>
+                }
+              >
+                <Input
+                  type="text"
+                  required
+                  value={state}
+                  onChange={(e) => setState(e.target.value)}
+                  placeholder="e.g. Île-de-France, New York"
+                  className="font-sans text-caption bg-background border-none rounded-lg"
+                />
+              </Field>
+
+              <Field
+                label={
+                  <span>
+                    City <span className="text-destructive">*</span>
+                  </span>
+                }
+              >
+                <Input
+                  type="text"
+                  required
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  placeholder="e.g. Paris, New York"
+                  className="font-sans text-caption bg-background border-none rounded-lg"
+                />
+              </Field>
+            </div>
+          </div>
 
           <div className="pt-4 border-t border-border">
             <Eyebrow className="block mb-3">

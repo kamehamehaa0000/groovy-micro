@@ -83,6 +83,9 @@ async function runArtistTests() {
         stageName: "Hélène Vane",
         slug: "helene-vane",
         bio: "French impressionist pianist and neoclassical composer.",
+        country: "France",
+        state: "Île-de-France",
+        city: "Paris",
         socialLinks: {
           instagram: "https://instagram.com/helenevane",
           website: "https://helenevane.com",
@@ -100,6 +103,13 @@ async function runArtistTests() {
 
     if (!artist1Id || upgradeData1.profile.slug !== "helene-vane") {
       throw new Error("Profile creation failed or returned invalid slug");
+    }
+    if (
+      upgradeData1.profile.country !== "france" ||
+      upgradeData1.profile.state !== "île-de-france" ||
+      upgradeData1.profile.city !== "paris"
+    ) {
+      throw new Error("Profile creation failed to store or return country, state, or city in lowercase");
     }
     if (upgradeData1.user.role !== "ARTIST" || !freshArtist1Token) {
       throw new Error("User role not promoted or fresh access token missing");
@@ -133,6 +143,9 @@ async function runArtistTests() {
       headers: { authorization: `Bearer ${freshArtist1Token}` },
       payload: {
         stageName: "Duplicate Vane",
+        country: "France",
+        state: "Île-de-France",
+        city: "Paris",
       },
     });
 
@@ -150,6 +163,9 @@ async function runArtistTests() {
       headers: { authorization: `Bearer ${listener2.tokens.accessToken}` },
       payload: {
         stageName: "Miles Echo",
+        country: "United States",
+        state: "New York",
+        city: "New York",
       },
     });
     const upgradeData2 = JSON.parse(upgradeRes2.body);
@@ -165,6 +181,9 @@ async function runArtistTests() {
       headers: { authorization: `Bearer ${listener3.tokens.accessToken}` },
       payload: {
         stageName: "Miles Echo",
+        country: "United States",
+        state: "Illinois",
+        city: "Chicago",
       },
     });
     const upgradeData3 = JSON.parse(upgradeRes3.body);
@@ -182,6 +201,9 @@ async function runArtistTests() {
       payload: {
         stageName: "System Admin Sound",
         slug: `system-admin-sound-${Date.now()}`,
+        country: "Germany",
+        state: "Berlin",
+        city: "Berlin",
       },
     });
 
@@ -204,6 +226,33 @@ async function runArtistTests() {
     }
     console.log("   ✅ Admin kept ADMIN role after creating an artist profile\n");
 
+    // 2e. Testing Optional Location on Server (Nullability & Backward Compatibility)
+    console.log("2️⃣e Testing Optional Location on Server (Nullability & Backward Compatibility)...");
+    const testListener = await createTestUser("LISTENER", "Location Test Listener");
+    createdUserIds.push(testListener.user.id);
+    const optionalLocationUpgradeRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/artists",
+      headers: { authorization: `Bearer ${testListener.tokens.accessToken}` },
+      payload: {
+        stageName: "Optional Location Artist",
+      },
+    });
+    if (optionalLocationUpgradeRes.statusCode !== 201) {
+      throw new Error(
+        `Expected 201 Created for artist profile without location, got ${optionalLocationUpgradeRes.statusCode}: ${optionalLocationUpgradeRes.body}`
+      );
+    }
+    const optionalLocationData = JSON.parse(optionalLocationUpgradeRes.body);
+    if (
+      optionalLocationData.profile.country !== null ||
+      optionalLocationData.profile.state !== null ||
+      optionalLocationData.profile.city !== null
+    ) {
+      throw new Error("Expected country, state, and city to be null when omitted");
+    }
+    console.log("   ✅ Status 201 Created: Artists without location default country, state, and city to null\n");
+
     // 3. Studio Profile Access & Update (GET /me, PATCH /me)
     console.log("3️⃣ Testing Studio Profile Endpoints (GET /me, PATCH /me)...");
     const meRes = await app.inject({
@@ -216,10 +265,16 @@ async function runArtistTests() {
       throw new Error(`Expected 200 OK from GET /me, got ${meRes.statusCode}: ${meRes.body}`);
     }
     const meData = JSON.parse(meRes.body);
-    if (meData.id !== artist1Id || meData.followersCount !== 0) {
-      throw new Error("GET /me returned invalid profile or follower count");
+    if (
+      meData.id !== artist1Id ||
+      meData.followersCount !== 0 ||
+      meData.country !== "france" ||
+      meData.state !== "île-de-france" ||
+      meData.city !== "paris"
+    ) {
+      throw new Error("GET /me returned invalid profile or follower count or location");
     }
-    console.log("   ✅ GET /me returned correct artist studio profile with followersCount = 0");
+    console.log("   ✅ GET /me returned correct artist studio profile with followersCount = 0 and location");
 
     // The owner's own view is cached per user
     const selfArtistKey = cacheKeys.profile.selfArtist(listener1.user.id);
@@ -235,6 +290,7 @@ async function runArtistTests() {
       payload: {
         bio: "Updated Parisian concert pianist bio.",
         bannerUrl: "https://pub-d2ff94b6e6924c22875a6799aa101a70.r2.dev/artists/banner.webp",
+        city: "Lyon",
       },
     });
 
@@ -244,11 +300,12 @@ async function runArtistTests() {
     const updateData = JSON.parse(updateRes.body);
     if (
       updateData.profile.bio !== "Updated Parisian concert pianist bio." ||
-      updateData.profile.bannerUrl !== "https://pub-d2ff94b6e6924c22875a6799aa101a70.r2.dev/artists/banner.webp"
+      updateData.profile.bannerUrl !== "https://pub-d2ff94b6e6924c22875a6799aa101a70.r2.dev/artists/banner.webp" ||
+      updateData.profile.city !== "lyon"
     ) {
       throw new Error("Profile fields not updated properly");
     }
-    console.log("   ✅ PATCH /me successfully updated bio and bannerUrl\n");
+    console.log("   ✅ PATCH /me successfully updated bio, bannerUrl, and city\n");
 
     // An edit must drop both own-view keys, so the next read cannot serve the old row
     if (

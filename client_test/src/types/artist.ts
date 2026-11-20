@@ -16,6 +16,9 @@ export interface ArtistProfile {
   stageName: string;
   slug: string;
   bio: string | null;
+  country?: string | null;
+  state?: string | null;
+  city?: string | null;
   bannerUrl: string | null;
   avatarUrl?: string | null;
   verified: boolean;
@@ -41,6 +44,9 @@ export interface CreateArtistInput {
   stageName: string;
   slug?: string;
   bio?: string;
+  country: string;
+  state: string;
+  city: string;
   socialLinks?: Record<string, string>;
 }
 
@@ -48,6 +54,9 @@ export interface UpdateArtistInput {
   stageName?: string;
   slug?: string;
   bio?: string | null;
+  country?: string | null;
+  state?: string | null;
+  city?: string | null;
   bannerUrl?: string | null;
   avatarUrl?: string | null;
   socialLinks?: Record<string, string>;

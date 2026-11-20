@@ -40,6 +40,12 @@ export function ProfileTab({
     setEditSlug,
     editBio,
     setEditBio,
+    editCountry,
+    setEditCountry,
+    editState,
+    setEditState,
+    editCity,
+    setEditCity,
     editInstagram,
     setEditInstagram,
     editWebsite,
@@ -222,6 +228,9 @@ export function ProfileTab({
             stageName={editStageName}
             slug={editSlug}
             bio={editBio}
+            country={editCountry}
+            state={editState}
+            city={editCity}
             instagram={editInstagram}
             website={editWebsite}
             spotify={editSpotify}
@@ -237,6 +246,15 @@ export function ProfileTab({
                   break
                 case 'bio':
                   setEditBio(value)
+                  break
+                case 'country':
+                  setEditCountry(value)
+                  break
+                case 'state':
+                  setEditState(value)
+                  break
+                case 'city':
+                  setEditCity(value)
                   break
                 case 'instagram':
                   setEditInstagram(value)
@@ -263,6 +281,19 @@ export function ProfileTab({
                 {artistProfile.bio || 'No biography set yet.'}
               </p>
             </div>
+
+            {(artistProfile.city || artistProfile.state || artistProfile.country) && (
+              <div>
+                <span className="font-eyebrow text-eyebrow uppercase tracking-wider text-muted-foreground block mb-1">
+                  Origin &amp; Location
+                </span>
+                <p className="leading-relaxed text-muted-foreground">
+                  {[artistProfile.city, artistProfile.state, artistProfile.country]
+                    .filter(Boolean)
+                    .join(', ')}
+                </p>
+              </div>
+            )}
 
             {artistProfile.socialLinks &&
               Object.keys(artistProfile.socialLinks).length > 0 && (

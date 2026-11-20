@@ -7,13 +7,25 @@ export interface IdentityFormProps {
   stageName: string
   slug: string
   bio: string
+  country: string
+  state: string
+  city: string
   instagram: string
   website: string
   spotify: string
   isDirty: boolean
   isSaving: boolean
   onChange: (
-    field: 'stageName' | 'slug' | 'bio' | 'instagram' | 'website' | 'spotify',
+    field:
+      | 'stageName'
+      | 'slug'
+      | 'bio'
+      | 'country'
+      | 'state'
+      | 'city'
+      | 'instagram'
+      | 'website'
+      | 'spotify',
     value: string,
   ) => void
   onSave: (e: FormEvent) => void
@@ -31,6 +43,9 @@ export function IdentityForm({
   stageName,
   slug,
   bio,
+  country,
+  state,
+  city,
   instagram,
   website,
   spotify,
@@ -76,6 +91,48 @@ export function IdentityForm({
           className="border-none rounded-lg"
           onChange={(e) => onChange('bio', e.target.value)}
         />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div>
+          <FieldLabel tone="muted" spacing="tight">
+            Country
+          </FieldLabel>
+          <TitleInput
+            size="body"
+            type="text"
+            value={country}
+            className="border-none rounded-lg"
+            onChange={(e) => onChange('country', e.target.value)}
+            placeholder="e.g. France"
+          />
+        </div>
+        <div>
+          <FieldLabel tone="muted" spacing="tight">
+            State / Province
+          </FieldLabel>
+          <TitleInput
+            size="body"
+            type="text"
+            value={state}
+            className="border-none rounded-lg"
+            onChange={(e) => onChange('state', e.target.value)}
+            placeholder="e.g. Île-de-France"
+          />
+        </div>
+        <div>
+          <FieldLabel tone="muted" spacing="tight">
+            City
+          </FieldLabel>
+          <TitleInput
+            size="body"
+            type="text"
+            value={city}
+            className="border-none rounded-lg"
+            onChange={(e) => onChange('city', e.target.value)}
+            placeholder="e.g. Paris"
+          />
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
