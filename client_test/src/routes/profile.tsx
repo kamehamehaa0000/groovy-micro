@@ -32,6 +32,7 @@ import { SettingsShell } from '../Components/settings/SettingsShell'
 import { PlanComparison } from '../Components/subscriptions/PlanComparison'
 import type { UserProfile } from '../types/auth'
 import { H2 } from '../Components/ui/typography'
+import { capitalizeLocation, formatLocation } from '../lib/formatters'
 
 export const Route = createFileRoute('/profile')({
   component: ProfileComponent,
@@ -60,6 +61,9 @@ function ProfileComponent() {
   const [activeTab, setActiveTab] = useState<ProfileTab>('account')
 
   const [displayName, setDisplayName] = useState('')
+  const [country, setCountry] = useState('')
+  const [state, setState] = useState('')
+  const [city, setCity] = useState('')
   const [isUpdatingProfile, setIsUpdatingProfile] = useState(false)
 
   // Pre-Saved Releases State
@@ -120,6 +124,9 @@ function ProfileComponent() {
   useEffect(() => {
     if (user) {
       setDisplayName(user.displayName)
+      setCountry(capitalizeLocation(user.country))
+      setState(capitalizeLocation(user.state))
+      setCity(capitalizeLocation(user.city))
       setIsPrivateAccount(!!user.isPrivateAccount)
       setListeningActivityPrivacy(
         user.listeningActivityPrivacy || 'FRIENDS_ONLY',
@@ -205,7 +212,7 @@ function ProfileComponent() {
   // claim an artist presence that /studio cannot find.
   const isArtist = isArtistAccount(user, artistProfile)
 
-  // --- Profile Update (Display Name) ---
+  // --- Profile Update (Display Name & Optional Location) ---
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault()
     setIsUpdatingProfile(true)
@@ -213,11 +220,14 @@ function ProfileComponent() {
     try {
       await api.patch('/api/v1/users/profile', {
         displayName: displayName.trim(),
+        country: country.trim() || null,
+        state: state.trim() || null,
+        city: city.trim() || null,
       })
       await refreshProfile()
-      notify.success('Curator display name updated successfully.')
+      notify.success('Profile details updated successfully.')
     } catch (err: any) {
-      notify.error('Failed to update curator display name: ' + err.message)
+      notify.error('Failed to update profile: ' + err.message)
     } finally {
       setIsUpdatingProfile(false)
     }
@@ -558,6 +568,12 @@ function ProfileComponent() {
             handleUpdateProfile,
             displayName,
             setDisplayName,
+            country,
+            setCountry,
+            state,
+            setState,
+            city,
+            setCity,
             isUpdatingProfile,
             user,
             isLoadingArtistProfile,
@@ -1323,6 +1339,12 @@ function AccountIdentityTab(
   handleUpdateProfile: (e: React.FormEvent) => Promise<void>,
   displayName: string,
   setDisplayName: Dispatch<SetStateAction<string>>,
+  country: string,
+  setCountry: Dispatch<SetStateAction<string>>,
+  state: string,
+  setState: Dispatch<SetStateAction<string>>,
+  city: string,
+  setCity: Dispatch<SetStateAction<string>>,
   isUpdatingProfile: boolean,
   user: UserProfile,
   isLoadingArtistProfile: boolean,
@@ -1380,27 +1402,26 @@ function AccountIdentityTab(
         </Link>
       </div>
 
-      {/* Edit Display Name */}
+      {/* Edit Display Name & Location */}
       <div className="p-2 sm:p-4 rounded-2xl shadow-xs">
         <div className="flex items-center justify-between mb-1">
           <h3 className="font-sans font-bold text-title sm:text-lg text-foreground">
-            Curator Display Name
+            Curator Identity &amp; Location
           </h3>
         </div>
         <p className="font-sans text-caption text-muted-foreground mb-5">
-          This name will be displayed across your public playlists, comments,
-          and community interactions.
+          Your display name and optional location used for regional curation and personalized recommendations.
         </p>
         <form
           onSubmit={handleUpdateProfile}
-          className="flex w-full flex-col gap-3 sm:flex-row sm:items-end"
+          className="space-y-4"
         >
-          <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="space-y-1.5">
             <label
               htmlFor="edit-display-name"
               className="font-eyebrow text-eyebrow uppercase tracking-widest text-muted-foreground block"
             >
-              Name
+              Curator Name
             </label>
             <input
               id="edit-display-name"
@@ -1413,17 +1434,80 @@ function AccountIdentityTab(
             />
           </div>
 
-          <button
-            type="submit"
-            disabled={isUpdatingProfile}
-            className="w-full sm:w-auto shrink-0 bg-foreground text-background font-eyebrow text-eyebrow uppercase tracking-wider font-semibold py-2.5 px-6 rounded-full hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer shadow-xs"
-          >
-            {isUpdatingProfile ? (
-              <Loader2Icon className="w-5 h-5 animate-spin" />
-            ) : (
-              'Save Changes'
-            )}
-          </button>
+          <div className="pt-2">
+            <div className="font-eyebrow text-eyebrow uppercase tracking-widest text-muted-foreground mb-2 block">
+              Origin &amp; Location (Optional)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="edit-country"
+                  className="font-eyebrow text-eyebrow uppercase tracking-wider text-muted-foreground/80 block"
+                >
+                  Country
+                </label>
+                <input
+                  id="edit-country"
+                  type="text"
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value)}
+                  onBlur={() => setCountry(capitalizeLocation(country))}
+                  className="w-full select-text rounded-xl border border-border bg-background px-4 py-2.5 sm:py-3 text-body text-foreground focus:outline-none focus:border-primary transition-colors placeholder:text-muted-foreground/50 font-sans"
+                  placeholder="e.g. France, United States"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="edit-state"
+                  className="font-eyebrow text-eyebrow uppercase tracking-wider text-muted-foreground/80 block"
+                >
+                  State / Province
+                </label>
+                <input
+                  id="edit-state"
+                  type="text"
+                  value={state}
+                  onChange={(e) => setState(e.target.value)}
+                  onBlur={() => setState(capitalizeLocation(state))}
+                  className="w-full select-text rounded-xl border border-border bg-background px-4 py-2.5 sm:py-3 text-body text-foreground focus:outline-none focus:border-primary transition-colors placeholder:text-muted-foreground/50 font-sans"
+                  placeholder="e.g. Île-de-France, New York"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="edit-city"
+                  className="font-eyebrow text-eyebrow uppercase tracking-wider text-muted-foreground/80 block"
+                >
+                  City
+                </label>
+                <input
+                  id="edit-city"
+                  type="text"
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  onBlur={() => setCity(capitalizeLocation(city))}
+                  className="w-full select-text rounded-xl border border-border bg-background px-4 py-2.5 sm:py-3 text-body text-foreground focus:outline-none focus:border-primary transition-colors placeholder:text-muted-foreground/50 font-sans"
+                  placeholder="e.g. Paris, New York"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={isUpdatingProfile}
+              className="w-full sm:w-auto shrink-0 bg-foreground text-background font-eyebrow text-eyebrow uppercase tracking-wider font-semibold py-2.5 px-6 rounded-full hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer shadow-xs"
+            >
+              {isUpdatingProfile ? (
+                <Loader2Icon className="w-5 h-5 animate-spin" />
+              ) : (
+                'Save Changes'
+              )}
+            </button>
+          </div>
         </form>
       </div>
 
@@ -1460,6 +1544,12 @@ function AccountIdentityTab(
             <span className="text-muted-foreground shrink-0">Role</span>
             <span className="font-eyebrow text-eyebrow uppercase text-foreground">
               {isArtist && user.role !== 'ADMIN' ? 'ARTIST' : user.role}
+            </span>
+          </div>
+          <div className="py-3 flex flex-col gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <span className="text-muted-foreground shrink-0">Location</span>
+            <span className="text-foreground font-medium">
+              {formatLocation(user.city, user.state, user.country)}
             </span>
           </div>
           {isArtist && (

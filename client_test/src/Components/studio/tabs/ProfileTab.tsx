@@ -7,6 +7,7 @@ import type { ProfileState } from '../hooks/useProfileForm'
 import { IdentityForm } from './IdentityForm'
 import { H1, H3 } from '../../ui/typography'
 import { Button } from '../../ui'
+import { formatLocation } from '../../../lib/formatters'
 
 interface ProfileTabProps {
   artistProfile: ArtistProfile
@@ -288,9 +289,11 @@ export function ProfileTab({
                   Origin &amp; Location
                 </span>
                 <p className="leading-relaxed text-muted-foreground">
-                  {[artistProfile.city, artistProfile.state, artistProfile.country]
-                    .filter(Boolean)
-                    .join(', ')}
+                  {formatLocation(
+                    artistProfile.city,
+                    artistProfile.state,
+                    artistProfile.country,
+                  )}
                 </p>
               </div>
             )}

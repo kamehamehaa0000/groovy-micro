@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState, useRef } from 'react'
 import { artistsApi, slugifyText } from '../../../lib/artists.api'
 import type { ArtistProfile } from '../../../types/artist'
 import { notify } from '../../../lib/toast'
+import { capitalizeLocation } from '../../../lib/formatters'
 
 export function useProfileForm(
   artistProfile: ArtistProfile | null,
@@ -273,9 +274,9 @@ export function useProfileForm(
     setEditStageName(artistProfile.stageName)
     setEditSlug(artistProfile.slug)
     setEditBio(artistProfile.bio || '')
-    setEditCountry(artistProfile.country || '')
-    setEditState(artistProfile.state || '')
-    setEditCity(artistProfile.city || '')
+    setEditCountry(capitalizeLocation(artistProfile.country))
+    setEditState(capitalizeLocation(artistProfile.state))
+    setEditCity(capitalizeLocation(artistProfile.city))
     setEditInstagram(artistProfile.socialLinks?.instagram || '')
     setEditWebsite(artistProfile.socialLinks?.website || '')
     setEditSpotify(artistProfile.socialLinks?.spotify || '')
@@ -286,9 +287,9 @@ export function useProfileForm(
     setEditStageName(artist.stageName)
     setEditSlug(artist.slug)
     setEditBio(artist.bio || '')
-    setEditCountry(artist.country || '')
-    setEditState(artist.state || '')
-    setEditCity(artist.city || '')
+    setEditCountry(capitalizeLocation(artist.country))
+    setEditState(capitalizeLocation(artist.state))
+    setEditCity(capitalizeLocation(artist.city))
     setEditInstagram(artist.socialLinks?.instagram || '')
     setEditWebsite(artist.socialLinks?.website || '')
     setEditSpotify(artist.socialLinks?.spotify || '')

@@ -21,6 +21,9 @@ export interface UserProfile {
   email: string;
   displayName: string;
   avatarUrl: string | null;
+  country?: string | null;
+  state?: string | null;
+  city?: string | null;
   role: UserRole;
   isEmailVerified: boolean;
   isPrivateAccount?: boolean;

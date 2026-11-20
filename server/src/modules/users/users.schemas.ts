@@ -13,11 +13,34 @@ export const updateProfileSchema = z
       .url("Avatar URL must be a valid URL")
       .nullable()
       .optional(),
+    country: z
+      .string()
+      .max(100, "Country cannot exceed 100 characters")
+      .trim()
+      .nullable()
+      .optional(),
+    state: z
+      .string()
+      .max(100, "State cannot exceed 100 characters")
+      .trim()
+      .nullable()
+      .optional(),
+    city: z
+      .string()
+      .max(100, "City cannot exceed 100 characters")
+      .trim()
+      .nullable()
+      .optional(),
   })
   .refine(
-    (data) => data.displayName !== undefined || data.avatarUrl !== undefined,
+    (data) =>
+      data.displayName !== undefined ||
+      data.avatarUrl !== undefined ||
+      data.country !== undefined ||
+      data.state !== undefined ||
+      data.city !== undefined,
     {
-      message: "At least one field (displayName or avatarUrl) must be provided",
+      message: "At least one field must be provided",
     }
   );
 

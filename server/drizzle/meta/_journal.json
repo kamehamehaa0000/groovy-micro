@@ -15,6 +15,13 @@
       "when": 1788610000000,
       "tag": "0001_add_artist_location",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1788611000000,
+      "tag": "0002_add_user_location",
+      "breakpoints": true
     }
   ]
 }

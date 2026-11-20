@@ -63,6 +63,18 @@ export class UsersService {
       updateData.avatarUrl = input.avatarUrl
     }
 
+    if (input.country !== undefined) {
+      updateData.country = input.country ? input.country.trim().toLowerCase() : null
+    }
+
+    if (input.state !== undefined) {
+      updateData.state = input.state ? input.state.trim().toLowerCase() : null
+    }
+
+    if (input.city !== undefined) {
+      updateData.city = input.city ? input.city.trim().toLowerCase() : null
+    }
+
     const [updatedUser] = await db
       .update(users)
       .set(updateData)
@@ -72,6 +84,9 @@ export class UsersService {
         email: users.email,
         displayName: users.displayName,
         avatarUrl: users.avatarUrl,
+        country: users.country,
+        state: users.state,
+        city: users.city,
         role: users.role,
         isEmailVerified: users.isEmailVerified,
         updatedAt: users.updatedAt,

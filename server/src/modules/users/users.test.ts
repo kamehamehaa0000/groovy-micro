@@ -94,8 +94,8 @@ async function runTests() {
   }
   console.log("   ✅ Status 403 Forbidden: Uploading for another user was blocked\n");
 
-  // 4. Test Update Profile (displayName & avatarUrl)
-  console.log("4️⃣ Testing Profile Update (displayName & avatarUrl)...");
+  // 4. Test Update Profile (displayName, avatarUrl & location)
+  console.log("4️⃣ Testing Profile Update (displayName, avatarUrl & location)...");
   const updateProfileRes = await app.inject({
     method: "PATCH",
     url: "/api/v1/users/profile",
@@ -103,6 +103,9 @@ async function runTests() {
     payload: {
       displayName: "Updated Senior Groover",
       avatarUrl: avatarUrlData.publicUrl,
+      country: "France",
+      state: "Île-de-France",
+      city: "Paris",
     },
   });
 
@@ -113,7 +116,10 @@ async function runTests() {
   const updateProfileData = JSON.parse(updateProfileRes.body);
   if (
     updateProfileData.user.displayName !== "Updated Senior Groover" ||
-    updateProfileData.user.avatarUrl !== avatarUrlData.publicUrl
+    updateProfileData.user.avatarUrl !== avatarUrlData.publicUrl ||
+    updateProfileData.user.country !== "france" ||
+    updateProfileData.user.state !== "île-de-france" ||
+    updateProfileData.user.city !== "paris"
   ) {
     throw new Error("Profile fields did not update correctly in response");
   }
@@ -124,11 +130,18 @@ async function runTests() {
     .from(users)
     .where(eq(users.id, userId));
 
-  if (userInDb.displayName !== "Updated Senior Groover" || userInDb.avatarUrl !== avatarUrlData.publicUrl) {
+  if (
+    userInDb.displayName !== "Updated Senior Groover" ||
+    userInDb.avatarUrl !== avatarUrlData.publicUrl ||
+    userInDb.country !== "france" ||
+    userInDb.state !== "île-de-france" ||
+    userInDb.city !== "paris"
+  ) {
     throw new Error("PostgreSQL data does not match updated profile!");
   }
   console.log("   ✅ Status 200 OK");
   console.log("   ✅ Display Name updated to:", userInDb.displayName);
+  console.log("   ✅ Location updated in DB to:", `${userInDb.city}, ${userInDb.state}, ${userInDb.country}`);
   console.log("   ✅ Avatar URL updated in DB to:", userInDb.avatarUrl, "\n");
 
   // 5. Test Update Password with wrong current password

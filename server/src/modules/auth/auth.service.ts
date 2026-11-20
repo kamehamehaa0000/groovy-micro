@@ -47,6 +47,9 @@ export interface CurrentUserProfile {
   email: string
   displayName: string
   avatarUrl: string | null
+  country?: string | null
+  state?: string | null
+  city?: string | null
   role: UserRole
   isEmailVerified: boolean
   isPrivateAccount: boolean
@@ -1023,6 +1026,9 @@ export class AuthService {
         email: users.email,
         displayName: users.displayName,
         avatarUrl: users.avatarUrl,
+        country: users.country,
+        state: users.state,
+        city: users.city,
         role: users.role,
         isEmailVerified: users.isEmailVerified,
         isPrivateAccount: users.isPrivateAccount,
