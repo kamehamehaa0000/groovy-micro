@@ -1,6 +1,8 @@
 export interface TasteProfile {
   topGenres: { genre: string; weight: number }[];
   topMoods: { mood: string; weight: number }[];
+  topLanguages?: { language: string; weight: number }[];
+  preferredLanguages?: string[];
   avgBpm: number | null;
   avgEnergy: number | null;
   totalSignals: number;

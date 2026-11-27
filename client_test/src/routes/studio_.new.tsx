@@ -89,6 +89,12 @@ function StudioNewReleasePage() {
   const [releaseSubGenre, setReleaseSubGenre] = useState<string>('')
   const [releaseMoods, setReleaseMoods] = useState<string[]>([])
   const [releaseTags, setReleaseTags] = useState<string[]>([])
+  const [releaseLanguage, setReleaseLanguage] = useState('')
+  const [releaseIsInstrumental, setReleaseIsInstrumental] = useState(false)
+  const [releaseIsExplicit, setReleaseIsExplicit] = useState(false)
+  const [releaseRecordLabel, setReleaseRecordLabel] = useState('')
+  const [releaseCopyrightLine, setReleaseCopyrightLine] = useState('')
+  const [releaseUpc, setReleaseUpc] = useState('')
   const [releaseCoverUrl, setReleaseCoverUrl] = useState('')
   const [releaseCoverFile, setReleaseCoverFile] = useState<File | null>(null)
   const [releaseCoverPreview, setReleaseCoverPreview] = useState<string | null>(
@@ -637,6 +643,12 @@ function StudioNewReleasePage() {
     setReleaseSubGenre('')
     setReleaseMoods([])
     setReleaseTags([])
+    setReleaseLanguage('')
+    setReleaseIsInstrumental(false)
+    setReleaseIsExplicit(false)
+    setReleaseRecordLabel('')
+    setReleaseCopyrightLine('')
+    setReleaseUpc('')
     setReleaseCoverUrl('')
     setReleaseCoverFile(null)
     setReleaseCoverPreview(null)
@@ -734,7 +746,9 @@ function StudioNewReleasePage() {
             durationSeconds: singleTrackDuration,
             trackNumber: 1,
             discNumber: 1,
-            isExplicit: singleTrackExplicit,
+            isExplicit: releaseIsExplicit || singleTrackExplicit,
+            language: releaseLanguage.trim() || undefined,
+            isInstrumental: releaseIsInstrumental,
             rawAudioKey: singleTrackAudioKey || undefined,
             audioUrl: singleTrackAudioUrl || undefined,
             coverImageUrl: finalCoverUrl,
@@ -758,6 +772,12 @@ function StudioNewReleasePage() {
           subGenre: releaseSubGenre || undefined,
           moods: releaseMoods.length > 0 ? releaseMoods : undefined,
           tags: releaseTags.length > 0 ? releaseTags : undefined,
+          language: releaseLanguage.trim() || undefined,
+          isInstrumental: releaseIsInstrumental,
+          isExplicit: releaseIsExplicit || singleTrackExplicit,
+          recordLabel: releaseRecordLabel.trim() || undefined,
+          copyrightLine: releaseCopyrightLine.trim() || undefined,
+          upc: releaseUpc.trim() || undefined,
           releaseDate: todayDate,
           scheduledReleaseAt: scheduledReleaseAtIso,
           visibility: releaseVisibility,
@@ -832,6 +852,12 @@ function StudioNewReleasePage() {
           subGenre: releaseSubGenre || undefined,
           moods: releaseMoods.length > 0 ? releaseMoods : undefined,
           tags: releaseTags.length > 0 ? releaseTags : undefined,
+          language: releaseLanguage.trim() || undefined,
+          isInstrumental: releaseIsInstrumental,
+          isExplicit: releaseIsExplicit || singleTrackExplicit,
+          recordLabel: releaseRecordLabel.trim() || undefined,
+          copyrightLine: releaseCopyrightLine.trim() || undefined,
+          upc: releaseUpc.trim() || undefined,
           releaseDate: todayDate,
           scheduledReleaseAt: scheduledReleaseAtIso,
           visibility: releaseVisibility,
@@ -995,6 +1021,18 @@ function StudioNewReleasePage() {
             onTagsChange={setReleaseTags}
             description={releaseDescription}
             onDescriptionChange={setReleaseDescription}
+            language={releaseLanguage}
+            onLanguageChange={setReleaseLanguage}
+            isInstrumental={releaseIsInstrumental}
+            onIsInstrumentalChange={setReleaseIsInstrumental}
+            isExplicit={releaseIsExplicit}
+            onIsExplicitChange={setReleaseIsExplicit}
+            recordLabel={releaseRecordLabel}
+            onRecordLabelChange={setReleaseRecordLabel}
+            copyrightLine={releaseCopyrightLine}
+            onCopyrightLineChange={setReleaseCopyrightLine}
+            upc={releaseUpc}
+            onUpcChange={setReleaseUpc}
             allowComments={releaseAllowComments}
             onAllowCommentsChange={setReleaseAllowComments}
           />

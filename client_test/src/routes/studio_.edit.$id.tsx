@@ -77,6 +77,12 @@ function StudioEditReleasePage() {
   const [releaseSubGenre, setReleaseSubGenre] = useState<string>('')
   const [releaseMoods, setReleaseMoods] = useState<string[]>([])
   const [releaseTags, setReleaseTags] = useState<string[]>([])
+  const [releaseLanguage, setReleaseLanguage] = useState('')
+  const [releaseIsInstrumental, setReleaseIsInstrumental] = useState(false)
+  const [releaseIsExplicit, setReleaseIsExplicit] = useState(false)
+  const [releaseRecordLabel, setReleaseRecordLabel] = useState('')
+  const [releaseCopyrightLine, setReleaseCopyrightLine] = useState('')
+  const [releaseUpc, setReleaseUpc] = useState('')
   const [releaseCoverUrl, setReleaseCoverUrl] = useState('')
   const [releaseCoverFile, setReleaseCoverFile] = useState<File | null>(null)
   const [releaseCoverPreview, setReleaseCoverPreview] = useState<string | null>(
@@ -141,6 +147,12 @@ function StudioEditReleasePage() {
         setReleaseSubGenre(data.subGenre || '')
         setReleaseMoods(data.moods || [])
         setReleaseTags(data.tags || [])
+        setReleaseLanguage(data.language || '')
+        setReleaseIsInstrumental(data.isInstrumental || false)
+        setReleaseIsExplicit(data.isExplicit || false)
+        setReleaseRecordLabel(data.recordLabel || '')
+        setReleaseCopyrightLine(data.copyrightLine || '')
+        setReleaseUpc(data.upc || '')
         setReleaseCoverUrl(data.coverImageUrl)
         setReleaseVisibility(data.visibility || 'PUBLIC')
         setReleaseAllowComments(data.allowComments ?? true)
@@ -304,6 +316,12 @@ function StudioEditReleasePage() {
         subGenre: releaseSubGenre || null,
         moods: releaseMoods,
         tags: releaseTags,
+        language: releaseLanguage.trim() || null,
+        isInstrumental: releaseIsInstrumental,
+        isExplicit: releaseIsExplicit,
+        recordLabel: releaseRecordLabel.trim() || null,
+        copyrightLine: releaseCopyrightLine.trim() || null,
+        upc: releaseUpc.trim() || null,
         description: releaseDescription.trim() || null,
         coverImageUrl: finalCoverUrl,
         visibility: releaseVisibility,
@@ -491,6 +509,18 @@ function StudioEditReleasePage() {
             onTagsChange={setReleaseTags}
             description={releaseDescription}
             onDescriptionChange={setReleaseDescription}
+            language={releaseLanguage}
+            onLanguageChange={setReleaseLanguage}
+            isInstrumental={releaseIsInstrumental}
+            onIsInstrumentalChange={setReleaseIsInstrumental}
+            isExplicit={releaseIsExplicit}
+            onIsExplicitChange={setReleaseIsExplicit}
+            recordLabel={releaseRecordLabel}
+            onRecordLabelChange={setReleaseRecordLabel}
+            copyrightLine={releaseCopyrightLine}
+            onCopyrightLineChange={setReleaseCopyrightLine}
+            upc={releaseUpc}
+            onUpcChange={setReleaseUpc}
             allowComments={releaseAllowComments}
             onAllowCommentsChange={setReleaseAllowComments}
           />

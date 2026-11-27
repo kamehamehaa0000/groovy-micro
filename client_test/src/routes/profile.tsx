@@ -23,7 +23,7 @@ import {
 import type { PreSavedRelease } from '../types/catalog'
 import type { UserEntitlements } from '../types/subscriptions'
 import { Switch } from '../Components/ui'
-import { Loader2Icon } from 'lucide-react'
+import { Loader2Icon, X } from 'lucide-react'
 import { notify } from '../lib/toast'
 import { ConfirmDialog } from '../Components/ui/Modal'
 import { ImageCropModal } from '../Components/common/ImageCropModal'
@@ -33,6 +33,12 @@ import { PlanComparison } from '../Components/subscriptions/PlanComparison'
 import type { UserProfile } from '../types/auth'
 import { H2 } from '../Components/ui/typography'
 import { capitalizeLocation, formatLocation } from '../lib/formatters'
+import {
+  LANGUAGES,
+  LANGUAGE_OPTIONS,
+  POPULAR_LANGUAGE_CODES,
+  getLanguageName,
+} from '../lib/languages'
 
 export const Route = createFileRoute('/profile')({
   component: ProfileComponent,
@@ -64,6 +70,7 @@ function ProfileComponent() {
   const [country, setCountry] = useState('')
   const [state, setState] = useState('')
   const [city, setCity] = useState('')
+  const [preferredLanguages, setPreferredLanguages] = useState<string[]>([])
   const [isUpdatingProfile, setIsUpdatingProfile] = useState(false)
 
   // Pre-Saved Releases State
@@ -127,6 +134,7 @@ function ProfileComponent() {
       setCountry(capitalizeLocation(user.country))
       setState(capitalizeLocation(user.state))
       setCity(capitalizeLocation(user.city))
+      setPreferredLanguages(user.preferredLanguages || [])
       setIsPrivateAccount(!!user.isPrivateAccount)
       setListeningActivityPrivacy(
         user.listeningActivityPrivacy || 'FRIENDS_ONLY',
@@ -223,6 +231,7 @@ function ProfileComponent() {
         country: country.trim() || null,
         state: state.trim() || null,
         city: city.trim() || null,
+        preferredLanguages,
       })
       await refreshProfile()
       notify.success('Profile details updated successfully.')
@@ -574,6 +583,8 @@ function ProfileComponent() {
             setState,
             city,
             setCity,
+            preferredLanguages,
+            setPreferredLanguages,
             isUpdatingProfile,
             user,
             isLoadingArtistProfile,
@@ -1345,6 +1356,8 @@ function AccountIdentityTab(
   setState: Dispatch<SetStateAction<string>>,
   city: string,
   setCity: Dispatch<SetStateAction<string>>,
+  preferredLanguages: string[],
+  setPreferredLanguages: Dispatch<SetStateAction<string[]>>,
   isUpdatingProfile: boolean,
   user: UserProfile,
   isLoadingArtistProfile: boolean,
@@ -1495,6 +1508,78 @@ function AccountIdentityTab(
             </div>
           </div>
 
+          {/* Preferred Music Languages (Optional) */}
+          <div className="pt-2">
+            <div className="font-eyebrow text-eyebrow uppercase tracking-widest text-muted-foreground mb-1 block">
+              Preferred Music Languages (Optional)
+            </div>
+            <p className="font-sans text-caption text-muted-foreground/80 mb-3">
+              We personalize your Discovery feeds, Mixes, and regional recommendations based on these languages.
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2 mb-3 min-h-8">
+              {preferredLanguages.length === 0 ? (
+                <span className="font-sans text-caption text-muted-foreground/60 italic">
+                  All languages (Global default)
+                </span>
+              ) : (
+                preferredLanguages.map((code) => (
+                  <span
+                    key={code}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-foreground text-background text-caption font-medium shadow-xs"
+                  >
+                    <span>{getLanguageName(code) || code}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreferredLanguages((prev) =>
+                          prev.filter((c) => c !== code),
+                        )
+                      }
+                      className="cursor-pointer hover:opacity-75 focus:outline-none"
+                      title="Remove language"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+
+            <div className="w-full sm:w-80">
+              <select
+                value=""
+                onChange={(e) => {
+                  const code = e.target.value
+                  if (code && !preferredLanguages.includes(code)) {
+                    setPreferredLanguages([...preferredLanguages, code])
+                  }
+                }}
+                className="w-full select-text rounded-xl border border-border bg-background px-3 py-2.5 text-body text-foreground focus:outline-none focus:border-primary cursor-pointer font-sans"
+              >
+                <option value="">+ Add preferred music language...</option>
+                <optgroup label="Popular Languages">
+                  {POPULAR_LANGUAGE_CODES.filter(
+                    (c) => !preferredLanguages.includes(c),
+                  ).map((code) => (
+                    <option key={`pref-pop-${code}`} value={code}>
+                      {LANGUAGES[code]}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="All Languages">
+                  {LANGUAGE_OPTIONS.filter(
+                    ({ code }) => !preferredLanguages.includes(code),
+                  ).map(({ code, name }) => (
+                    <option key={`pref-all-${code}`} value={code}>
+                      {name}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </div>
+          </div>
+
           <div className="flex justify-end pt-2">
             <button
               type="submit"
@@ -1550,6 +1635,16 @@ function AccountIdentityTab(
             <span className="text-muted-foreground shrink-0">Location</span>
             <span className="text-foreground font-medium">
               {formatLocation(user.city, user.state, user.country)}
+            </span>
+          </div>
+          <div className="py-3 flex flex-col gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+            <span className="text-muted-foreground shrink-0">Music Languages</span>
+            <span className="text-foreground font-medium">
+              {user.preferredLanguages && user.preferredLanguages.length > 0
+                ? user.preferredLanguages
+                    .map((c) => getLanguageName(c) || c)
+                    .join(', ')
+                : 'All Languages (Global)'}
             </span>
           </div>
           {isArtist && (

@@ -65,6 +65,12 @@ export const albums = pgTable(
     subGenre: varchar("sub_genre", { length: 80 }),
     moods: jsonb("moods").$type<string[]>().default([]),
     tags: jsonb("tags").$type<string[]>().default([]),
+    language: varchar("language", { length: 10 }),
+    isInstrumental: boolean("is_instrumental").notNull().default(false),
+    isExplicit: boolean("is_explicit").notNull().default(false),
+    recordLabel: varchar("record_label", { length: 150 }),
+    copyrightLine: varchar("copyright_line", { length: 255 }),
+    upc: varchar("upc", { length: 30 }),
     releaseDate: date("release_date").notNull(),
 
     // Scheduling & Status Lifecycle
@@ -99,6 +105,8 @@ export const albums = pgTable(
       .on(table.artistId, table.status, table.releaseDate)
       .where(sql`${table.deletedAt} IS NULL`),
     index("idx_albums_status").on(table.status),
+    index("idx_albums_language").on(table.language),
+    index("idx_albums_is_explicit").on(table.isExplicit),
     index("idx_albums_scope_uploader").on(table.scope, table.uploaderUserId),
     index("idx_albums_scheduled_at").on(table.scheduledReleaseAt),
     index("idx_albums_visibility").on(table.visibility),
@@ -136,6 +144,9 @@ export const songs = pgTable(
     trackNumber: integer("track_number").default(1),
     discNumber: integer("disc_number").default(1),
     isExplicit: boolean("is_explicit").notNull().default(false),
+    language: varchar("language", { length: 10 }),
+    isInstrumental: boolean("is_instrumental").notNull().default(false),
+    isrc: varchar("isrc", { length: 20 }),
     scope: catalogScopeEnum("scope").notNull().default("GLOBAL"),
     uploaderUserId: uuid("uploader_user_id").references(() => users.id, { onDelete: "cascade" }),
 
@@ -173,6 +184,7 @@ export const songs = pgTable(
       .on(table.albumId, table.discNumber, table.trackNumber)
       .where(sql`${table.deletedAt} IS NULL`),
     index("idx_songs_status").on(table.processingStatus),
+    index("idx_songs_language").on(table.language),
     index("idx_songs_scope_uploader").on(table.scope, table.uploaderUserId),
     index("idx_songs_title").on(table.title),
     index("idx_songs_deleted_at").on(table.deletedAt),

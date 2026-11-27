@@ -206,6 +206,9 @@ async function runTests() {
     throw new Error(`GET /me failed (${meRes.statusCode}): ${meRes.body}`);
   }
   const meData = JSON.parse(meRes.body);
+  if (!("country" in meData.user) || !("state" in meData.user) || !("city" in meData.user)) {
+    throw new Error(`Expected country, state, city in /auth/me response`);
+  }
   console.log("   ✅ Status 200 OK");
   console.log("   ✅ User Identity:", meData.user.displayName, `(${meData.user.email})`);
   console.log("   ✅ Active Subscription Plan:", meData.user.subscription.planId);
@@ -243,7 +246,12 @@ async function runTests() {
     method: "PATCH",
     url: "/api/v1/users/profile",
     headers: { authorization: `Bearer ${accessToken}` },
-    payload: { displayName: "Cache Invalidated" },
+    payload: {
+      displayName: "Cache Invalidated",
+      country: "United States",
+      state: "California",
+      city: "Los Angeles",
+    },
   });
   if (patchProfileRes.statusCode !== 200) {
     throw new Error(`Profile update failed: ${patchProfileRes.body}`);
@@ -258,9 +266,14 @@ async function runTests() {
     headers: { authorization: `Bearer ${accessToken}` },
   });
   const meAfterPatch = JSON.parse(meAfterPatchRes.body);
-  if (meAfterPatch.user?.displayName !== "Cache Invalidated") {
+  if (
+    meAfterPatch.user?.displayName !== "Cache Invalidated" ||
+    meAfterPatch.user?.country !== "united states" ||
+    meAfterPatch.user?.state !== "california" ||
+    meAfterPatch.user?.city !== "los angeles"
+  ) {
     throw new Error(
-      `Expected the refreshed /auth/me to report the new display name, got ${meAfterPatchRes.body}`
+      `Expected the refreshed /auth/me to report the new display name and location, got ${meAfterPatchRes.body}`
     );
   }
   console.log("   ✅ Profile write invalidated the cache; the next read returned fresh data\n");

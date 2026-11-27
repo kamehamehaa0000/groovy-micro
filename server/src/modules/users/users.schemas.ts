@@ -31,6 +31,10 @@ export const updateProfileSchema = z
       .trim()
       .nullable()
       .optional(),
+    preferredLanguages: z
+      .array(z.string().max(10))
+      .max(30, "Cannot select more than 30 preferred languages")
+      .optional(),
   })
   .refine(
     (data) =>
@@ -38,7 +42,8 @@ export const updateProfileSchema = z
       data.avatarUrl !== undefined ||
       data.country !== undefined ||
       data.state !== undefined ||
-      data.city !== undefined,
+      data.city !== undefined ||
+      data.preferredLanguages !== undefined,
     {
       message: "At least one field must be provided",
     }

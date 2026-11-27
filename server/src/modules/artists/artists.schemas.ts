@@ -38,7 +38,7 @@ export const createArtistSchema = z.object({
     .trim()
     .optional(),
   socialLinks: z
-    .record(z.string().url("Invalid social media URL"))
+    .record(z.string(), z.string().url("Invalid social media URL"))
     .optional(),
 });
 
@@ -95,7 +95,7 @@ export const updateArtistSchema = z.object({
     .nullable()
     .optional(),
   socialLinks: z
-    .record(z.string().url("Invalid social media URL"))
+    .record(z.string(), z.string().url("Invalid social media URL"))
     .optional(),
   pinnedReleaseId: z
     .string()

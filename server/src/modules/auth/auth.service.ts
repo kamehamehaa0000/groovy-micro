@@ -50,6 +50,7 @@ export interface CurrentUserProfile {
   country?: string | null
   state?: string | null
   city?: string | null
+  preferredLanguages?: string[]
   role: UserRole
   isEmailVerified: boolean
   isPrivateAccount: boolean
@@ -1029,6 +1030,7 @@ export class AuthService {
         country: users.country,
         state: users.state,
         city: users.city,
+        preferredLanguages: users.preferredLanguages,
         role: users.role,
         isEmailVerified: users.isEmailVerified,
         isPrivateAccount: users.isPrivateAccount,
@@ -1081,6 +1083,10 @@ export class AuthService {
       email: user.email,
       displayName: user.displayName,
       avatarUrl: user.avatarUrl,
+      country: user.country ?? null,
+      state: user.state ?? null,
+      city: user.city ?? null,
+      preferredLanguages: user.preferredLanguages ?? [],
       role: effectiveRole,
       isEmailVerified: user.isEmailVerified,
       isPrivateAccount: user.isPrivateAccount,

@@ -128,8 +128,16 @@ export class RecommendationsService {
       // Redis fault-tolerant fallback
     }
 
+    const [userRow] = await db
+      .select({ preferredLanguages: users.preferredLanguages })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    const preferredLanguages = userRow?.preferredLanguages ?? [];
+
     const genreWeights = new Map<string, number>();
     const moodWeights = new Map<string, number>();
+    const languageWeights = new Map<string, number>();
     const bpmValues: number[] = [];
     const energyValues: number[] = [];
     let totalSignalWeight = 0;
@@ -141,6 +149,7 @@ export class RecommendationsService {
         moods: songs.moods,
         bpm: songs.bpm,
         energy: songs.energy,
+        language: songs.language,
       })
       .from(playlistSongs)
       .innerJoin(songs, eq(playlistSongs.songId, songs.id))
@@ -173,6 +182,12 @@ export class RecommendationsService {
           moodWeights.set(mood, (moodWeights.get(mood) || 0) + weight);
         }
       }
+      if (track.language) {
+        languageWeights.set(
+          track.language,
+          (languageWeights.get(track.language) || 0) + weight
+        );
+      }
       if (track.bpm && track.bpm > 0) bpmValues.push(track.bpm);
       if (typeof track.energy === "number") energyValues.push(track.energy);
     }
@@ -184,6 +199,7 @@ export class RecommendationsService {
         moods: songs.moods,
         bpm: songs.bpm,
         energy: songs.energy,
+        language: songs.language,
       })
       .from(songLikes)
       .innerJoin(songs, eq(songLikes.songId, songs.id))
@@ -204,6 +220,12 @@ export class RecommendationsService {
           moodWeights.set(mood, (moodWeights.get(mood) || 0) + weight);
         }
       }
+      if (track.language) {
+        languageWeights.set(
+          track.language,
+          (languageWeights.get(track.language) || 0) + weight
+        );
+      }
       if (track.bpm && track.bpm > 0) bpmValues.push(track.bpm);
       if (typeof track.energy === "number") energyValues.push(track.energy);
     }
@@ -215,6 +237,7 @@ export class RecommendationsService {
         moods: songs.moods,
         bpm: songs.bpm,
         energy: songs.energy,
+        language: songs.language,
         completed: listeningHistory.completed,
       })
       .from(listeningHistory)
@@ -241,6 +264,12 @@ export class RecommendationsService {
           moodWeights.set(mood, (moodWeights.get(mood) || 0) + weight);
         }
       }
+      if (track.language) {
+        languageWeights.set(
+          track.language,
+          (languageWeights.get(track.language) || 0) + weight
+        );
+      }
       if (track.bpm && track.bpm > 0) bpmValues.push(track.bpm);
       if (typeof track.energy === "number") energyValues.push(track.energy);
     }
@@ -262,6 +291,14 @@ export class RecommendationsService {
       .sort((a, b) => b.weight - a.weight)
       .slice(0, 5);
 
+    const topLanguages = Array.from(languageWeights.entries())
+      .map(([language, raw]) => ({
+        language,
+        weight: totalSignalWeight > 0 ? Number((raw / totalSignalWeight).toFixed(3)) : 0,
+      }))
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 5);
+
     const avgBpm =
       bpmValues.length > 0
         ? Math.round(bpmValues.reduce((a, b) => a + b, 0) / bpmValues.length)
@@ -277,6 +314,8 @@ export class RecommendationsService {
     const profile: TasteProfile = {
       topGenres,
       topMoods,
+      topLanguages,
+      preferredLanguages,
       avgBpm,
       avgEnergy,
       totalSignals: totalSignalWeight,
@@ -714,6 +753,8 @@ export class RecommendationsService {
         energy: songs.energy,
         playsCount: songs.playsCount,
         likesCount: songs.likesCount,
+        language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+        isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -770,6 +811,24 @@ export class RecommendationsService {
         score += 1.5;
       }
 
+      // Language affinity bonus (preferred language = +3.5 bonus; top history language = weight * 3.0)
+      if (song.language) {
+        if (
+          tasteProfile.preferredLanguages &&
+          tasteProfile.preferredLanguages.includes(song.language)
+        ) {
+          score += 3.5;
+          reason = `Recommended in your preferred language`;
+        } else if (tasteProfile.topLanguages) {
+          const langMatch = tasteProfile.topLanguages.find(
+            (l) => l.language.toLowerCase() === song.language?.toLowerCase()
+          );
+          if (langMatch) {
+            score += langMatch.weight * 3.0;
+          }
+        }
+      }
+
       // Platform popularity normalization bonus
       score += Math.log10(Math.max(1, song.playsCount)) * 0.5;
 
@@ -816,6 +875,8 @@ export class RecommendationsService {
           energy: songs.energy,
           playsCount: songs.playsCount,
           likesCount: songs.likesCount,
+          language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+          isInstrumental: songs.isInstrumental,
         })
         .from(songs)
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1097,6 +1158,8 @@ export class RecommendationsService {
         energy: songs.energy,
         playsCount: songs.playsCount,
         likesCount: songs.likesCount,
+        language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+        isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1222,6 +1285,8 @@ export class RecommendationsService {
         energy: songs.energy,
         playsCount: songs.playsCount,
         likesCount: songs.likesCount,
+        language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+        isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1491,6 +1556,8 @@ export class RecommendationsService {
         energy: songs.energy,
         playsCount: songs.playsCount,
         likesCount: songs.likesCount,
+        language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+        isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1534,6 +1601,8 @@ export class RecommendationsService {
           energy: songs.energy,
           playsCount: songs.playsCount,
           likesCount: songs.likesCount,
+          language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+          isInstrumental: songs.isInstrumental,
         })
         .from(songs)
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1700,6 +1769,8 @@ export class RecommendationsService {
         energy: songs.energy,
         playsCount: songs.playsCount,
         likesCount: songs.likesCount,
+        language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+        isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1742,6 +1813,8 @@ export class RecommendationsService {
           energy: songs.energy,
           playsCount: songs.playsCount,
           likesCount: songs.likesCount,
+          language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+          isInstrumental: songs.isInstrumental,
         })
         .from(songs)
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -2287,6 +2360,8 @@ export class RecommendationsService {
         energy: songs.energy,
         playsCount: songs.playsCount,
         likesCount: songs.likesCount,
+        language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
+        isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))

@@ -75,6 +75,10 @@ export class UsersService {
       updateData.city = input.city ? input.city.trim().toLowerCase() : null
     }
 
+    if (input.preferredLanguages !== undefined) {
+      updateData.preferredLanguages = input.preferredLanguages
+    }
+
     const [updatedUser] = await db
       .update(users)
       .set(updateData)
@@ -87,6 +91,7 @@ export class UsersService {
         country: users.country,
         state: users.state,
         city: users.city,
+        preferredLanguages: users.preferredLanguages,
         role: users.role,
         isEmailVerified: users.isEmailVerified,
         updatedAt: users.updatedAt,
@@ -96,7 +101,11 @@ export class UsersService {
       throw this.fastify.httpErrors.notFound('User not found')
     }
 
-    // Display name and avatar feed the composite profile
+    if (input.preferredLanguages !== undefined) {
+      await cacheManager.invalidateRecommendationsForUser(userId).catch(() => null)
+    }
+
+    // Display name, location and preferences feed the composite profile
     await cacheManager.invalidateSelfProfile(userId)
 
     return updatedUser

@@ -6,6 +6,7 @@ import {
   boolean,
   integer,
   timestamp,
+  jsonb,
 } from "drizzle-orm/pg-core";
 import {
   userRoleEnum,
@@ -24,6 +25,7 @@ export const users = pgTable(
     country: varchar("country", { length: 100 }),
     state: varchar("state", { length: 100 }),
     city: varchar("city", { length: 100 }),
+    preferredLanguages: jsonb("preferred_languages").$type<string[]>().default([]),
     role: userRoleEnum("role").notNull().default("LISTENER"),
     isEmailVerified: boolean("is_email_verified").notNull().default(false),
     isActive: boolean("is_active").notNull().default(true),

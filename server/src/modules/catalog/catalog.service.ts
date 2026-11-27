@@ -283,6 +283,9 @@ export class CatalogService {
       }
     }
 
+    const hasExplicitTrack = input.tracks?.some((t) => t.isExplicit) ?? false;
+    const albumIsExplicit = input.isExplicit || hasExplicitTrack;
+
     const result = await db.transaction(async (tx) => {
       const albumCoverUrl = this.ensureFullUrl(input.coverImageUrl)!;
 
@@ -301,6 +304,12 @@ export class CatalogService {
           subGenre: input.subGenre ?? (input.tracks?.[0]?.subGenre ?? null),
           moods: input.moods ?? [],
           tags: input.tags ?? [],
+          language: input.language ?? null,
+          isInstrumental: input.isInstrumental ?? false,
+          isExplicit: albumIsExplicit,
+          recordLabel: input.recordLabel ?? null,
+          copyrightLine: input.copyrightLine ?? null,
+          upc: input.upc ?? null,
           releaseDate: releaseDateDay,
           status: isScheduled ? "SCHEDULED" : "PUBLISHED",
           visibility,
@@ -358,6 +367,9 @@ export class CatalogService {
               trackNumber,
               discNumber: trackInput.discNumber ?? 1,
               isExplicit: trackInput.isExplicit ?? false,
+              language: trackInput.language ?? input.language ?? null,
+              isInstrumental: trackInput.isInstrumental ?? input.isInstrumental ?? false,
+              isrc: trackInput.isrc ?? null,
               allowComments: trackInput.allowComments ?? true,
               rawAudioKey: trackInput.rawAudioKey ?? null,
               audioUrl: trackAudioUrl,
@@ -490,6 +502,12 @@ export class CatalogService {
             subGenre: albums.subGenre,
             moods: albums.moods,
             tags: albums.tags,
+            language: albums.language,
+            isInstrumental: albums.isInstrumental,
+            isExplicit: albums.isExplicit,
+            recordLabel: albums.recordLabel,
+            copyrightLine: albums.copyrightLine,
+            upc: albums.upc,
             releaseDate: albums.releaseDate,
             status: albums.status,
             visibility: albums.visibility,
@@ -544,6 +562,9 @@ export class CatalogService {
             trackNumber: songs.trackNumber,
             discNumber: songs.discNumber,
             isExplicit: songs.isExplicit,
+            language: songs.language,
+            isInstrumental: songs.isInstrumental,
+            isrc: songs.isrc,
             allowComments: songs.allowComments,
             rawAudioKey: songs.rawAudioKey,
             audioUrl: songs.audioUrl,
@@ -792,6 +813,12 @@ export class CatalogService {
         ...(input.subGenre !== undefined ? { subGenre: input.subGenre } : {}),
         ...(input.moods !== undefined ? { moods: input.moods } : {}),
         ...(input.tags !== undefined ? { tags: input.tags } : {}),
+        ...(input.language !== undefined ? { language: input.language } : {}),
+        ...(input.isInstrumental !== undefined ? { isInstrumental: input.isInstrumental } : {}),
+        ...(input.isExplicit !== undefined ? { isExplicit: input.isExplicit } : {}),
+        ...(input.recordLabel !== undefined ? { recordLabel: input.recordLabel } : {}),
+        ...(input.copyrightLine !== undefined ? { copyrightLine: input.copyrightLine } : {}),
+        ...(input.upc !== undefined ? { upc: input.upc } : {}),
         ...(input.releaseDate ? { releaseDate: input.releaseDate } : {}),
         status: isScheduled ? "SCHEDULED" : "PUBLISHED",
         visibility,
@@ -1144,6 +1171,9 @@ export class CatalogService {
           subGenre: input.subGenre ?? null,
           moods: input.moods ?? [],
           tags: input.tags ?? [],
+          language: input.language ?? null,
+          isInstrumental: input.isInstrumental ?? false,
+          isExplicit: input.isExplicit ?? false,
           releaseDate: new Date().toISOString().split("T")[0],
           totalTracks: 1,
           totalDurationSeconds: input.durationSeconds || 0,
@@ -1189,6 +1219,9 @@ export class CatalogService {
           trackNumber,
           discNumber: input.discNumber ?? 1,
           isExplicit: input.isExplicit ?? false,
+          language: input.language ?? null,
+          isInstrumental: input.isInstrumental ?? false,
+          isrc: input.isrc ?? null,
           allowComments: input.allowComments ?? true,
           rawAudioKey: input.rawAudioKey ?? null,
           audioUrl: finalAudioUrl,
@@ -1317,6 +1350,9 @@ export class CatalogService {
             trackNumber: songs.trackNumber,
             discNumber: songs.discNumber,
             isExplicit: songs.isExplicit,
+            language: songs.language,
+            isInstrumental: songs.isInstrumental,
+            isrc: songs.isrc,
             allowComments: songs.allowComments,
             rawAudioKey: songs.rawAudioKey,
             audioUrl: songs.audioUrl,
@@ -1528,6 +1564,11 @@ export class CatalogService {
           ...(input.isExplicit !== undefined
             ? { isExplicit: input.isExplicit }
             : {}),
+          ...(input.language !== undefined ? { language: input.language } : {}),
+          ...(input.isInstrumental !== undefined
+            ? { isInstrumental: input.isInstrumental }
+            : {}),
+          ...(input.isrc !== undefined ? { isrc: input.isrc } : {}),
           ...(input.allowComments !== undefined
             ? { allowComments: input.allowComments }
             : {}),

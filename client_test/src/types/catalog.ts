@@ -42,6 +42,9 @@ export interface InitialTrackInput {
   trackNumber?: number;
   discNumber?: number;
   isExplicit?: boolean;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isrc?: string | null;
   rawAudioKey?: string;
   audioUrl?: string;
   coverImageUrl?: string;
@@ -63,6 +66,12 @@ export interface CreateAlbumInput {
   tags?: string[];
   releaseDate?: string;
   allowComments?: boolean;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isExplicit?: boolean;
+  recordLabel?: string | null;
+  copyrightLine?: string | null;
+  upc?: string | null;
   tracks?: InitialTrackInput[];
 }
 
@@ -81,6 +90,12 @@ export interface UpdateAlbumInput {
   tags?: string[];
   releaseDate?: string;
   allowComments?: boolean;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isExplicit?: boolean;
+  recordLabel?: string | null;
+  copyrightLine?: string | null;
+  upc?: string | null;
 }
 
 export interface CreateSongInput {
@@ -99,6 +114,9 @@ export interface CreateSongInput {
   trackNumber?: number;
   discNumber?: number;
   isExplicit?: boolean;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isrc?: string | null;
   rawAudioKey?: string;
   audioUrl?: string;
   coverImageUrl?: string | null;
@@ -122,6 +140,9 @@ export interface UpdateSongInput {
   trackNumber?: number | null;
   discNumber?: number;
   isExplicit?: boolean;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isrc?: string | null;
   allowComments?: boolean;
   rawAudioKey?: string | null;
   audioUrl?: string | null;
@@ -147,6 +168,9 @@ export interface Song {
   trackNumber: number | null;
   discNumber: number;
   isExplicit: boolean;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isrc?: string | null;
   rawAudioKey: string | null;
   audioUrl: string | null;
   coverImageUrl?: string | null;
@@ -188,6 +212,12 @@ export interface Album {
   moods?: string[];
   tags?: string[];
   releaseDate: string;
+  language?: string | null;
+  isInstrumental?: boolean;
+  isExplicit?: boolean;
+  recordLabel?: string | null;
+  copyrightLine?: string | null;
+  upc?: string | null;
   status?: ReleaseStatus;
   visibility?: ReleaseVisibility;
   allowComments?: boolean;

@@ -24,6 +24,7 @@ export interface UserProfile {
   country?: string | null;
   state?: string | null;
   city?: string | null;
+  preferredLanguages?: string[];
   role: UserRole;
   isEmailVerified: boolean;
   isPrivateAccount?: boolean;

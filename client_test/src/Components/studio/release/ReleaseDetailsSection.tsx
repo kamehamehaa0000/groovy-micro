@@ -1,7 +1,13 @@
 import type { ChangeEvent, Dispatch, RefObject, SetStateAction } from 'react'
 import { Calendar, Check, Disc3 } from 'lucide-react'
 import { PRIMARY_GENRES, GENRE_SUBGENRES_MAP } from '../../../lib/taxonomy'
+import {
+  LANGUAGES,
+  LANGUAGE_OPTIONS,
+  POPULAR_LANGUAGE_CODES,
+} from '../../../lib/languages'
 import type { AlbumType, ReleaseVisibility } from '../../../types/catalog'
+import { Switch } from '../../ui/Switch'
 import {
   FieldLabel,
   GovernanceToggle,
@@ -41,6 +47,18 @@ export interface ReleaseDetailsSectionProps {
   onTagsChange: Dispatch<SetStateAction<string[]>>
   description: string
   onDescriptionChange: (value: string) => void
+  language?: string
+  onLanguageChange?: (value: string) => void
+  isInstrumental?: boolean
+  onIsInstrumentalChange?: (value: boolean) => void
+  isExplicit?: boolean
+  onIsExplicitChange?: (value: boolean) => void
+  recordLabel?: string
+  onRecordLabelChange?: (value: string) => void
+  copyrightLine?: string
+  onCopyrightLineChange?: (value: string) => void
+  upc?: string
+  onUpcChange?: (value: string) => void
   allowComments: boolean
   onAllowCommentsChange: Dispatch<SetStateAction<boolean>>
 }
@@ -81,6 +99,18 @@ export function ReleaseDetailsSection({
   onTagsChange,
   description,
   onDescriptionChange,
+  language = '',
+  onLanguageChange,
+  isInstrumental = false,
+  onIsInstrumentalChange,
+  isExplicit = false,
+  onIsExplicitChange,
+  recordLabel = '',
+  onRecordLabelChange,
+  copyrightLine = '',
+  onCopyrightLineChange,
+  upc = '',
+  onUpcChange,
   allowComments,
   onAllowCommentsChange,
 }: ReleaseDetailsSectionProps) {
@@ -341,6 +371,73 @@ export function ReleaseDetailsSection({
 
         <MoodChipRow selected={moods} onChange={onMoodsChange} />
         <TagChipInput tags={tags} onChange={onTagsChange} />
+
+        {/* Language & Vocal / Content Attributes */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1 border-t border-border-soft/60">
+          <div>
+            <FieldLabel>Primary Language</FieldLabel>
+            <SelectField
+              value={language}
+              disabled={isInstrumental}
+              onChange={(e) => onLanguageChange?.(e.target.value)}
+            >
+              <option value="">
+                {isInstrumental ? 'Instrumental / No Lyrics' : 'Select Release Language...'}
+              </option>
+              <optgroup label="Popular Languages">
+                {POPULAR_LANGUAGE_CODES.map((code) => (
+                  <option key={`pop-${code}`} value={code}>
+                    {LANGUAGES[code]}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="All Languages">
+                {LANGUAGE_OPTIONS.map(({ code, name }) => (
+                  <option key={`all-${code}`} value={code}>
+                    {name}
+                  </option>
+                ))}
+              </optgroup>
+            </SelectField>
+          </div>
+
+          <div className="flex flex-row items-center justify-between sm:justify-around gap-3 p-3 rounded-xl bg-background border border-border-soft">
+            <div
+              className="flex items-center gap-2 cursor-pointer select-none"
+              onClick={() => {
+                const next = !isInstrumental
+                onIsInstrumentalChange?.(next)
+                if (next) onLanguageChange?.('')
+              }}
+            >
+              <Switch
+                checked={isInstrumental}
+                onChange={(checked) => {
+                  onIsInstrumentalChange?.(checked)
+                  if (checked) onLanguageChange?.('')
+                }}
+                size="sm"
+              />
+              <span className="font-eyebrow text-eyebrow uppercase tracking-wider text-muted-foreground">
+                Instrumental
+              </span>
+            </div>
+
+            <div
+              className="flex items-center gap-2 cursor-pointer select-none"
+              onClick={() => onIsExplicitChange?.(!isExplicit)}
+            >
+              <Switch
+                checked={isExplicit}
+                onChange={(checked) => onIsExplicitChange?.(checked)}
+                size="sm"
+              />
+              <span className="font-eyebrow text-eyebrow uppercase tracking-wider text-muted-foreground">
+                Explicit [E]
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Liner Notes & Description */}
@@ -353,6 +450,58 @@ export function ReleaseDetailsSection({
           placeholder="Recording notes, inspiration, or credits..."
         />
       </div>
+
+      {/* Optional Publishing & Catalog Identifiers Accordion */}
+      <details className="group rounded-xl border border-border-soft bg-background/40 overflow-hidden">
+        <summary className="flex items-center justify-between p-3.5 cursor-pointer select-none hover:bg-muted/40 transition-colors">
+          <div className="flex items-center gap-2">
+            <span className="font-eyebrow text-eyebrow uppercase tracking-wider text-foreground font-semibold">
+              Publishing &amp; Distribution Identifiers
+            </span>
+            <span className="font-mono text-eyebrow text-muted-foreground">
+              (Optional)
+            </span>
+          </div>
+          <span className="font-mono text-eyebrow text-muted-foreground transition-transform duration-200 group-open:rotate-180">
+            ▼
+          </span>
+        </summary>
+
+        <div className="p-3.5 pt-0 space-y-3 border-t border-border-soft/60 mt-1">
+          <p className="font-sans text-caption text-muted-foreground pt-2">
+            Professional release metadata for distributor registration, copyright notice, and barcode identification.
+          </p>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <FieldLabel tone="muted">Record Label / Imprint</FieldLabel>
+              <MonoInput
+                placeholder="e.g. Independent or Label"
+                value={recordLabel}
+                onChange={(e) => onRecordLabelChange?.(e.target.value)}
+                size="sm"
+              />
+            </div>
+            <div>
+              <FieldLabel tone="muted">Copyright Line</FieldLabel>
+              <MonoInput
+                placeholder="e.g. ℗ 2026 Rawal Records"
+                value={copyrightLine}
+                onChange={(e) => onCopyrightLineChange?.(e.target.value)}
+                size="sm"
+              />
+            </div>
+            <div>
+              <FieldLabel tone="muted">UPC / EAN Barcode</FieldLabel>
+              <MonoInput
+                placeholder="e.g. 123456789012"
+                value={upc}
+                onChange={(e) => onUpcChange?.(e.target.value)}
+                size="sm"
+              />
+            </div>
+          </div>
+        </div>
+      </details>
 
       {/* Creator Governance: Comments & Discussions */}
       <GovernanceToggle

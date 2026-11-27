@@ -27,6 +27,7 @@ import { SongRow } from '../Components/common/SongRow'
 import { shuffleArray } from '../lib/shuffle'
 import { notify } from '../lib/toast'
 import { H1, H3 } from '../Components/ui/typography'
+import { getLanguageName } from '../lib/languages'
 
 export const Route = createFileRoute('/albums/$idOrSlug')({
   validateSearch: (
@@ -452,6 +453,16 @@ function AlbumDetailComponent() {
             {album.visibility === 'UNLISTED' ? (
               <Badge tone="neutral">Unlisted Link</Badge>
             ) : null}
+            {album.isExplicit ? (
+              <Badge tone="neutral" className="font-mono text-eyebrow px-1.5 font-bold">
+                E
+              </Badge>
+            ) : null}
+            {album.isInstrumental ? (
+              <Badge tone="neutral">Instrumental</Badge>
+            ) : album.language ? (
+              <Badge tone="neutral">{getLanguageName(album.language) || album.language.toUpperCase()}</Badge>
+            ) : null}
           </>
         }
         cover={
@@ -797,6 +808,18 @@ function AlbumDetailComponent() {
                   )
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Release Footer: Copyright, Label, and Metadata Notice */}
+          {(album.recordLabel || album.copyrightLine || album.upc || album.releaseDate) && (
+            <div className="pt-4 pb-2 border-t border-border-soft/60 font-sans text-caption text-muted-foreground space-y-1">
+              {album.releaseDate && (
+                <p>Released {new Date(album.releaseDate).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}</p>
+              )}
+              {album.recordLabel && <p>&copy; {album.recordLabel}</p>}
+              {album.copyrightLine && <p>{album.copyrightLine}</p>}
+              {album.upc && <p className="font-mono text-eyebrow">UPC: {album.upc}</p>}
             </div>
           )}
         </div>
