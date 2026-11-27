@@ -1,0 +1,628 @@
+diff --git a/build.zig b/build.zig
+index a799465..b00bee6 100644
+--- a/build.zig
++++ b/build.zig
+@@ -14,6 +14,11 @@ pub fn build(b: *std.Build) void {
+     update_web.addCopyFileToSource(web.getEmittedBin(), "wasm/js/olaf.wasm");
+     b.step("web", "Build the browser WebAssembly module into wasm/js/olaf.wasm").dependOn(&update_web.step);
+ 
++    const extract = extractModule(b);
++    const update_extract = b.addUpdateSourceFiles();
++    update_extract.addCopyFileToSource(extract.getEmittedBin(), "wasm/js/olaf-extract.wasm");
++    b.step("web-extract", "Build extraction-only WASM (desktop default preset)").dependOn(&update_extract.step);
++
+     if (target.result.cpu.arch == .wasm32) {
+         b.installArtifact(web);
+     } else {
+@@ -70,6 +75,27 @@ pub fn build(b: *std.Build) void {
+         }
+     }
+ 
++    if (target.result.cpu.arch != .wasm32) {
++        const reference = b.addExecutable(.{
++            .name = "olaf-extract-reference",
++            .root_module = b.createModule(.{ .target = target, .optimize = .ReleaseFast, .link_libc = true }),
++        });
++        addCoreSources(reference, b, &cflags, true, false);
++        reference.root_module.addIncludePath(b.path("src"));
++        reference.root_module.addCSourceFile(.{ .file = b.path("tests/olaf_extract_reference.c"), .flags = &cflags });
++        const match_reference = b.addExecutable(.{
++            .name = "olaf-remote-match-reference",
++            .root_module = b.createModule(.{ .target = target, .optimize = .ReleaseFast, .link_libc = true }),
++        });
++        addCoreSources(match_reference, b, &cflags, true, false);
++        match_reference.root_module.addIncludePath(b.path("src"));
++        match_reference.root_module.addCSourceFile(.{ .file = b.path("tests/olaf_remote_match_reference.c"), .flags = &cflags });
++        const install_match_reference = b.addInstallArtifact(match_reference, .{});
++        b.step("remote-match-reference", "Build native hash-only matcher test receiver").dependOn(&install_match_reference.step);
++        const install_reference = b.addInstallArtifact(reference, .{});
++        b.step("extract-reference", "Build native extraction oracle for WASM parity tests").dependOn(&install_reference.step);
++    }
++
+     // Focused C regressions also run without audio tools or a dataset.
+     const safety_step = b.step("test-db-safety", "Test fingerprint buffering and LMDB ownership");
+     const writer_test = b.addExecutable(.{
+@@ -290,3 +316,25 @@ fn addCoreSources(
+         exe.root_module.addCSourceFile(.{ .file = b.path("./src/olaf.c"), .flags = cflags });
+     }
+ }
++
++fn extractModule(b: *std.Build) *std.Build.Step.Compile {
++    const extract = b.addExecutable(.{
++        .name = "olaf-extract",
++        .root_module = b.createModule(.{
++            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
++            .optimize = .ReleaseSmall,
++            .link_libc = true,
++            .strip = true,
++        }),
++    });
++    extract.entry = .disabled;
++    extract.wasi_exec_model = .reactor;
++    extract.root_module.export_symbol_names = &.{ "malloc", "free" };
++    extract.root_module.addCSourceFiles(.{
++        .files = &.{ "src/olaf_wasm_extract.c", "src/pffft.c", "src/olaf_deque.c",
++            "src/olaf_max_filter_perceptual_van_herk.c", "src/olaf_ep_extractor.c",
++            "src/olaf_fp_extractor.c", "src/olaf_config.c" },
++        .flags = &.{ "-Wall", "-Wextra", "-Werror=return-type", "-std=gnu11" },
++    });
++    return extract;
++}
+diff --git a/src/olaf_fp_extractor.c b/src/olaf_fp_extractor.c
+index e20ab19..22328ec 100644
+--- a/src/olaf_fp_extractor.c
++++ b/src/olaf_fp_extractor.c
+@@ -65,7 +65,11 @@ void olaf_fp_extractor_destroy(Olaf_FP_Extractor * fp_extractor){
+ int olaf_ep_compare_event_points (const void * a, const void * b) {
+ 	struct eventpoint aPoint = *(struct eventpoint*) a;
+ 	struct eventpoint bPoint = *(struct eventpoint*) b;
+-	return (aPoint.timeIndex - bPoint.timeIndex);
++	// qsort is not stable across native libc and WASM libc. Equal-time
++	// peaks must have a deterministic order because usages limit selection.
++	if (aPoint.timeIndex != bPoint.timeIndex)
++		return (aPoint.timeIndex > bPoint.timeIndex) - (aPoint.timeIndex < bPoint.timeIndex);
++	return (aPoint.frequencyBin > bPoint.frequencyBin) - (aPoint.frequencyBin < bPoint.frequencyBin);
+ }
+ 
+ size_t olaf_fp_extractor_total(Olaf_FP_Extractor * fp_extractor){
+diff --git a/src/olaf_wasm_extract.c b/src/olaf_wasm_extract.c
+new file mode 100644
+index 0000000..466af79
+--- /dev/null
++++ b/src/olaf_wasm_extract.c
+@@ -0,0 +1,113 @@
++// Extraction-only WASM bridge. Distributed under OLAF's AGPL-3.0-or-later license.
++#include <stdint.h>
++#include <stdio.h>
++#include <assert.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include "pffft.h"
++#include "olaf_window.h"
++#include "olaf_config.h"
++#include "olaf_ep_extractor.h"
++#include "olaf_fp_extractor.h"
++
++// ABI records: three uint32 words, hash high, hash low, original frame index.
++__attribute__((import_module("env"), import_name("olaf_fingerprints")))
++void olaf_fingerprints(const uint32_t *records, uint32_t count);
++static struct {
++    Olaf_Config *config;
++    PFFFT_Setup *fft;
++    float *audio, *in, *out;
++    Olaf_EP_Extractor *ep;
++    Olaf_FP_Extractor *fp;
++    struct extracted_event_points *events;
++    uint32_t *records;
++    size_t pending;
++    int frame, primed, finished;
++} s;
++
++__attribute__((export_name("olaf_extract_destroy")))
++void olaf_extract_destroy(void) {
++    olaf_fp_extractor_destroy(s.fp);
++    olaf_ep_extractor_destroy(s.ep);
++    if (s.fft) pffft_destroy_setup(s.fft);
++    pffft_aligned_free(s.in); pffft_aligned_free(s.out);
++    free(s.audio); free(s.records);
++    olaf_config_destroy(s.config);
++    memset(&s, 0, sizeof(s));
++}
++
++__attribute__((export_name("olaf_extract_reset")))
++int olaf_extract_reset(void) {
++    olaf_extract_destroy();
++    s.config = olaf_config_default();
++    if (!s.config) goto failed;
++    s.fft = pffft_new_setup(s.config->audioBlockSize, PFFFT_REAL);
++    s.audio = calloc(s.config->audioBlockSize, sizeof(float));
++    s.in = pffft_aligned_malloc(s.config->audioBlockSize * sizeof(float));
++    s.out = pffft_aligned_malloc(s.config->audioBlockSize * sizeof(float));
++    s.ep = olaf_ep_extractor_new(s.config);
++    s.fp = olaf_fp_extractor_new(s.config);
++    s.records = malloc(s.config->maxFingerprints * 3 * sizeof(uint32_t));
++    if (!s.fft || !s.audio || !s.in || !s.out || !s.ep || !s.fp || !s.records) goto failed;
++    return 0;
++failed:
++    olaf_extract_destroy();
++    return -1;
++}
++
++static void emit(void) {
++    struct extracted_fingerprints *fps = olaf_fp_extractor_extract(s.fp, s.events, s.frame);
++    for (size_t i = 0; i < fps->fingerprintIndex; i++) {
++        uint64_t hash = olaf_fp_extractor_hash(fps->fingerprints[i]);
++        s.records[i*3] = (uint32_t)(hash >> 32);
++        s.records[i*3+1] = (uint32_t)hash;
++        s.records[i*3+2] = (uint32_t)fps->fingerprints[i].timeIndex1;
++    }
++    if (fps->fingerprintIndex) olaf_fingerprints(s.records, (uint32_t)fps->fingerprintIndex);
++    fps->fingerprintIndex = 0;
++}
++
++static void process(void) {
++    const float *window = olaf_fft_window(s.config->audioBlockSize);
++    for (int j=0; j<s.config->audioBlockSize; j++) s.in[j] = s.audio[j]*window[j];
++    pffft_transform_ordered(s.fft, s.in, s.out, 0, PFFFT_FORWARD);
++    s.events = olaf_ep_extractor_extract(s.ep, s.out, s.frame);
++    if (s.events->eventPointIndex > s.config->eventPointThreshold) emit();
++    s.frame++;
++}
++
++// The native reader primes one hop before its loop. Reproduce that framing,
++// including its padded final hop, rather than the legacy embedded WASM framing.
++static void complete_hop(void) {
++    if (s.primed) process();
++    s.primed = 1;
++    size_t overlap = s.config->audioBlockSize - s.config->audioStepSize;
++    memmove(s.audio, s.audio+s.config->audioStepSize, overlap*sizeof(float));
++    s.pending = 0;
++}
++
++__attribute__((export_name("olaf_extract_push")))
++int olaf_extract_push(const float *audio, size_t count) {
++    if (!s.config || s.finished) return -1;
++    const size_t overlap = s.config->audioBlockSize-s.config->audioStepSize;
++    for (size_t i=0; i<count; i++) {
++        s.audio[overlap+s.pending++] = audio[i];
++        if (s.pending == (size_t)s.config->audioStepSize) complete_hop();
++    }
++    return 0;
++}
++
++__attribute__((export_name("olaf_extract_finish")))
++int olaf_extract_finish(void) {
++    if (!s.config) return -1;
++    if (s.finished) return 0;
++    if (s.primed) {
++        size_t overlap = s.config->audioBlockSize-s.config->audioStepSize;
++        memset(s.audio+overlap+s.pending, 0, (s.config->audioStepSize-s.pending)*sizeof(float));
++        process();
++        if (s.events && s.events->eventPointIndex > 0) emit();
++    }
++    s.finished = 1;
++    return 0;
++}
+diff --git a/tests/olaf_extract_reference.c b/tests/olaf_extract_reference.c
+new file mode 100644
+index 0000000..592dccd
+--- /dev/null
++++ b/tests/olaf_extract_reference.c
+@@ -0,0 +1,19 @@
++// Native oracle: use the unchanged desktop stream processor and CSV writer.
++#include <stdio.h>
++#include "olaf_runner.h"
++#include "olaf_stream_processor.h"
++int main(int argc, char **argv) {
++    if (argc != 2) return 2;
++    Olaf_Config *config = olaf_config_default();
++    FILE *meta = tmpfile();
++    if (!config || !meta) return 3;
++    Olaf_Runner *runner = olaf_runner_new(OLAF_RUNNER_MODE_PRINT, config, NULL, meta);
++    if (!runner) return 4;
++    Olaf_Stream_Processor *processor = olaf_stream_processor_new(runner, argv[1], "test-audio.wav");
++    if (!processor) return 5;
++    olaf_stream_processor_process(processor);
++    olaf_stream_processor_destroy(processor);
++    olaf_runner_destroy(runner);
++    olaf_config_destroy(config);
++    return 0;
++}
+diff --git a/tests/olaf_remote_match_reference.c b/tests/olaf_remote_match_reference.c
+new file mode 100644
+index 0000000..baa6cc8
+--- /dev/null
++++ b/tests/olaf_remote_match_reference.c
+@@ -0,0 +1,33 @@
++// Test receiver: index native PCM, then match hash/frame TSV from stdin.
++// No query audio is decoded or fingerprinted here. AGPL-3.0-or-later.
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <inttypes.h>
++#include "olaf_runner.h"
++#include "olaf_stream_processor.h"
++#include "olaf_fp_matcher.h"
++// Existing matcher entry point; upstream has not declared it in its public header.
++extern void olaf_fp_matcher_match_single_fingerprint(Olaf_FP_Matcher*, uint32_t, uint64_t);
++int main(int argc, char **argv) {
++    if (argc != 3) return 2;
++    Olaf_Config *config = olaf_config_default();
++    if (!config) return 3;
++    free(config->dbFolder); config->dbFolder = strdup(argv[2]);
++    Olaf_Runner *runner = olaf_runner_new(OLAF_RUNNER_MODE_STORE, config, NULL, NULL);
++    if (!runner) return 4;
++    Olaf_Stream_Processor *processor = olaf_stream_processor_new(runner, argv[1], "native-reference.wav");
++    if (!processor) return 5;
++    olaf_stream_processor_process(processor);
++    olaf_stream_processor_destroy(processor); olaf_runner_destroy(runner);
++    Olaf_DB *db = olaf_db_new(config->dbFolder, true);
++    if (!db) return 6;
++    Olaf_FP_Matcher *matcher = olaf_fp_matcher_new(config, db, olaf_fp_matcher_callback_print_result);
++    if (!matcher) return 7;
++    uint32_t hi, lo, frame;
++    while (scanf("%"SCNu32" %"SCNu32" %"SCNu32, &hi, &lo, &frame) == 3)
++        olaf_fp_matcher_match_single_fingerprint(matcher, frame, ((uint64_t)hi<<32)|lo);
++    olaf_fp_matcher_print_results(matcher);
++    olaf_fp_matcher_destroy(matcher); olaf_db_destroy(db); olaf_config_destroy(config);
++    return 0;
++}
+diff --git a/wasm/js/olaf_extract.js b/wasm/js/olaf_extract.js
+new file mode 100644
+index 0000000..70a1a5f
+--- /dev/null
++++ b/wasm/js/olaf_extract.js
+@@ -0,0 +1,75 @@
++// AGPL-3.0-or-later. Input: mono Float32 PCM at exactly 16 kHz.
++export const INDEX_VERSION = 'olaf-f6f7cbe-default-stable-peaks-v1';
++export const SAMPLE_RATE = 16000;
++const CAPACITY = 4096;
++
++export async function createExtractor(wasmBytes, { onBatch = () => {}, maxSeconds = 30 } = {}) {
++  if (!Number.isFinite(maxSeconds) || maxSeconds <= 0 || maxSeconds > 30) throw new RangeError('maxSeconds must be in (0, 30]');
++  let memory;
++  const wasi = {
++    fd_write(fd, iovs, count, written) {
++      const view = new DataView(memory.buffer);
++      let total = 0;
++      for (let i = 0; i < count; i++) total += view.getUint32(iovs + i*8 + 4, true);
++      view.setUint32(written, total, true);
++      return 0;
++    },
++    environ_sizes_get(count, size) { const v = new DataView(memory.buffer); v.setUint32(count, 0, true); v.setUint32(size, 0, true); return 0; },
++    environ_get: () => 0, fd_close: () => 0, fd_seek: () => 0, fd_fdstat_get: () => 0,
++    proc_exit(code) { throw new Error(`OLAF exited: ${code}`); },
++  };
++  const { instance } = await WebAssembly.instantiate(wasmBytes, {
++    wasi_snapshot_preview1: wasi,
++    env: { olaf_fingerprints(ptr, count) {
++      // Copy: C reuses this buffer and malloc can grow memory.
++      const batch = new Uint32Array(memory.buffer, ptr, count*3).slice();
++      onBatch(batch);
++    } },
++  });
++  const api = instance.exports;
++  memory = api.memory;
++  api._initialize();
++  let ptr = api.malloc(CAPACITY * 4);
++  if (!ptr) throw new Error('OLAF input allocation failed');
++  let finished = false, disposed = false, samplesFed = 0;
++  function alive() { if (disposed) throw new Error('Extractor disposed'); }
++  function reset() {
++    alive();
++    if (api.olaf_extract_reset() !== 0) throw new Error('OLAF initialization failed');
++    finished = false; samplesFed = 0;
++  }
++  try { reset(); } catch (error) { api.free(ptr); throw error; }
++  return {
++    indexVersion: INDEX_VERSION,
++    sampleRate: SAMPLE_RATE,
++    stepSize: 128,
++    push(samples) {
++      alive();
++      if (finished) throw new Error('Call reset before another recording');
++      if (!(samples instanceof Float32Array)) throw new TypeError('Expected Float32Array');
++      if (samplesFed + samples.length > maxSeconds * SAMPLE_RATE) throw new RangeError('Recording exceeds duration limit');
++      // Validate before mutating the extraction state.
++      for (const sample of samples) if (!Number.isFinite(sample)) throw new TypeError('Non-finite PCM');
++      for (let i=0; i<samples.length; i+=CAPACITY) {
++        const chunk = samples.subarray(i, i+CAPACITY);
++        new Float32Array(memory.buffer, ptr, chunk.length).set(chunk);
++        if (api.olaf_extract_push(ptr, chunk.length) !== 0) throw new Error('OLAF push failed');
++      }
++      samplesFed += samples.length;
++    },
++    finish() { alive(); if (!finished && api.olaf_extract_finish() !== 0) throw new Error('OLAF finish failed'); finished = true; },
++    reset,
++    dispose() { if (!disposed) { api.olaf_extract_destroy(); api.free(ptr); ptr = 0; disposed = true; } },
++    get memoryBytes() { alive(); return memory.buffer.byteLength; },
++  };
++}
++
++// JSON-safe transport. Do not combine hash words using JavaScript bitwise ops.
++export function toPayload(batches) {
++  const fingerprints = [];
++  for (const batch of batches) {
++    if (!(batch instanceof Uint32Array) || batch.length % 3) throw new TypeError('Invalid fingerprint batch');
++    for (let i=0; i<batch.length; i+=3) fingerprints.push({ hi: batch[i], lo: batch[i+1], frame: batch[i+2] });
++  }
++  return { indexVersion: INDEX_VERSION, sampleRate: SAMPLE_RATE, stepSize: 128, fingerprints };
++}
+diff --git a/wasm/js/olaf_extract_worker.js b/wasm/js/olaf_extract_worker.js
+new file mode 100644
+index 0000000..2de7e35
+--- /dev/null
++++ b/wasm/js/olaf_extract_worker.js
+@@ -0,0 +1,16 @@
++// AGPL-3.0-or-later. One recording per worker; no audio leaves this worker.
++import { createExtractor, toPayload } from './olaf_extract.js';
++self.onmessage = async ({ data }) => {
++  let extractor;
++  try {
++    const response = await fetch(new URL('./olaf-extract.wasm', import.meta.url));
++    if (!response.ok) throw new Error(`WASM fetch failed: ${response.status}`);
++    const batches = [];
++    extractor = await createExtractor(await response.arrayBuffer(), { onBatch: b => batches.push(b) });
++    extractor.push(new Float32Array(data.pcm));
++    extractor.finish();
++    self.postMessage({ payload: toPayload(batches) });
++  } catch (error) {
++    self.postMessage({ error: String(error.message ?? error) });
++  } finally { extractor?.dispose(); }
++};
+diff --git a/wasm/js/olaf_remote.js b/wasm/js/olaf_remote.js
+new file mode 100644
+index 0000000..cfec937
+--- /dev/null
++++ b/wasm/js/olaf_remote.js
+@@ -0,0 +1,46 @@
++// AGPL-3.0-or-later. React can call these functions without owning WASM state.
++export async function extractPcm(samples) {
++  if (!(samples instanceof Float32Array) || samples.length > 16000*30) throw new RangeError('Expected at most 30 seconds of mono 16 kHz PCM');
++  const worker = new Worker(new URL('./olaf_extract_worker.js', import.meta.url), { type: 'module' });
++  try {
++    return await new Promise((resolve, reject) => {
++      const timer = setTimeout(() => reject(new Error('Extraction timed out')), 30000);
++      worker.onmessage = ({ data }) => { clearTimeout(timer); data.error ? reject(new Error(data.error)) : resolve(data.payload); };
++      worker.onerror = event => { clearTimeout(timer); reject(new Error(event.message || 'Extraction worker failed')); };
++      const pcm = samples.slice(); // Transfer a copy; retain the caller's buffer.
++      worker.postMessage({ pcm: pcm.buffer }, [pcm.buffer]);
++    });
++  } finally { worker.terminate(); }
++}
++
++// Decode MP3 or a MediaRecorder Blob, average channels, then resample to 16 kHz.
++// Browser resampling can differ slightly from FFmpeg; parity tests use identical
++// PCM so they test the extractor independently of decoding/resampling.
++export async function extractAudioBlob(blob) {
++  if (!(blob instanceof Blob) || blob.size === 0 || blob.size > 20*1024*1024) throw new RangeError('Expected a nonempty audio blob no larger than 20 MiB');
++  const context = new AudioContext();
++  let decoded;
++  try { decoded = await context.decodeAudioData(await blob.arrayBuffer()); }
++  finally { await context.close(); }
++  if (decoded.duration > 30) throw new RangeError('Audio must be at most 30 seconds');
++  const offline = new OfflineAudioContext(1, Math.max(1, Math.round(decoded.duration*16000)), 16000);
++  const mono = offline.createBuffer(1, decoded.length, decoded.sampleRate);
++  const target = mono.getChannelData(0);
++  for (let ch=0; ch<decoded.numberOfChannels; ch++) {
++    const source = decoded.getChannelData(ch);
++    for (let i=0; i<target.length; i++) target[i] += source[i]/decoded.numberOfChannels;
++  }
++  const source = offline.createBufferSource();
++  source.buffer = mono; source.connect(offline.destination); source.start();
++  const rendered = await offline.startRendering();
++  return extractPcm(rendered.getChannelData(0));
++}
++
++export async function submitQuery(endpoint, payload, { signal } = {}) {
++  const response = await fetch(endpoint, {
++    method: 'POST', headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify(payload), signal,
++  });
++  if (!response.ok) throw new Error(`Recognition request failed: ${response.status}`);
++  return response.json();
++}
+diff --git a/wasm/olaf_extract_test.mjs b/wasm/olaf_extract_test.mjs
+new file mode 100644
+index 0000000..ef6d910
+--- /dev/null
++++ b/wasm/olaf_extract_test.mjs
+@@ -0,0 +1,63 @@
++import assert from 'node:assert/strict';
++import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join, resolve } from 'node:path';
++import { execFileSync } from 'node:child_process';
++import { createExtractor, toPayload } from './js/olaf_extract.js';
++
++const native = resolve(process.argv[2]);
++const audio = process.argv.slice(3);
++assert.ok(audio.length, 'Pass native olaf_core and at least one audio file');
++const wasm = readFileSync(new URL('./js/olaf-extract.wasm', import.meta.url));
++const tmp = mkdtempSync(join(tmpdir(), 'olaf-extract-'));
++const batches = [];
++const extractor = await createExtractor(wasm, { onBatch: b => batches.push(b) });
++const canonical = rows => rows.sort((a,b) => a[1]-b[1] || a[0].localeCompare(b[0]));
++const flatten = () => canonical(toPayload(batches).fingerprints.map(f => [((BigInt(f.hi)<<32n)|BigInt(f.lo)).toString(), f.frame]));
++function extract(samples, chunkSize) {
++  batches.length = 0; extractor.reset();
++  for (let i=0; i<samples.length; i+=chunkSize) extractor.push(samples.subarray(i,i+chunkSize));
++  extractor.finish();
++  const result = flatten();
++  extractor.finish(); assert.deepEqual(flatten(), result, 'finish must be idempotent');
++  assert.throws(() => extractor.push(new Float32Array(1)), /reset/);
++  return result;
++}
++function oracle(samples) {
++  const raw = join(tmp, 'input.raw');
++  writeFileSync(raw, Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength));
++  const output = execFileSync(native, [raw], { maxBuffer: 16<<20, stdio: ['ignore','pipe','pipe'] }).toString();
++  return canonical(output.split('\n').filter(l=>/^\d+,/.test(l)).map(l=>{const c=l.split(','); return [c[0].trim(),Number(c[1])];}));
++}
++try {
++  for (const file of audio) {
++    const raw = execFileSync('ffmpeg',['-v','error','-i',file,'-t','15','-ac','1','-ar','16000','-f','f32le','-'],{maxBuffer:4<<20});
++    const samples = new Float32Array(raw.buffer,raw.byteOffset,raw.byteLength/4);
++    const expected = oracle(samples);
++    assert.ok(expected.length > 0, 'Music must produce fingerprints');
++    for (const size of [1,128,257,4096]) {
++      const actual=extract(samples,size);
++      assert.deepEqual(actual,expected,`Native parity for ${file}, chunks=${size}`);
++    }
++    // Partial-hop EOF, followed by an unrelated reset/session.
++    assert.deepEqual(extract(samples.subarray(0,samples.length-37),313),oracle(samples.subarray(0,samples.length-37)));
++    console.log(`PASS native parity: ${file}: ${expected.length} fingerprints, 4 chunk sizes + partial EOF`);
++  }
++  for (const length of [0,1,127,128,129,255,256,257,16000]) {
++    const silence=new Float32Array(length);
++    assert.deepEqual(extract(silence,73),oracle(silence));
++    assert.equal(flatten().length,0);
++  }
++  extractor.reset();
++  assert.throws(()=>extractor.push(new Float32Array([NaN])),/Non-finite/);
++  assert.throws(()=>extractor.push(new Float32Array(16000*31)),/duration/);
++  assert.throws(()=>extractor.push([1]),/Float32Array/);
++  const high=toPayload([new Uint32Array([0xffffffff,0xffffffff,7])]);
++  assert.equal(JSON.parse(JSON.stringify(high)).fingerprints[0].hi,4294967295);
++  assert.equal(((BigInt(high.fingerprints[0].hi)<<32n)|BigInt(high.fingerprints[0].lo)).toString(),'18446744073709551615');
++  const before=extractor.memoryBytes;
++  for(let i=0;i<100;i++){extractor.reset();extractor.push(new Float32Array(16000));extractor.finish();}
++  assert.equal(extractor.memoryBytes,before,'Repeated resets should not grow WASM memory');
++  console.log('PASS silence, EOF boundaries, reset isolation, 100-session memory check, validation, uint64 JSON transport');
++} finally { extractor.dispose(); extractor.dispose(); rmSync(tmp,{recursive:true,force:true}); }
++assert.throws(()=>extractor.reset(),/disposed/);
+diff --git a/wasm/olaf_remote_browser_test.mjs b/wasm/olaf_remote_browser_test.mjs
+new file mode 100644
+index 0000000..62c9e3a
+--- /dev/null
++++ b/wasm/olaf_remote_browser_test.mjs
+@@ -0,0 +1,76 @@
++import { createServer } from 'node:http';
++import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
++import { resolve, extname, sep } from 'node:path';
++import { createRequire } from 'node:module';
++import { execFileSync } from 'node:child_process';
++import assert from 'node:assert/strict';
++import { tmpdir } from 'node:os';
++const require = createRequire(import.meta.url);
++let chromium;
++try { ({chromium}=require('playwright')); }
++catch { ({chromium}=require(resolve(process.env.CODEX_PRIMARY_RUNTIME_NODE_MODULES ?? '/opt/codex/runtimes/codex-primary-runtime/dependencies/node/node_modules','playwright'))); }
++const root=resolve('.'), clip=resolve(process.argv[2]);
++const raw=execFileSync('ffmpeg',['-v','error','-i',clip,'-ac','1','-ar','16000','-f','f32le','-'],{maxBuffer:4<<20});
++const mime={'.html':'text/html','.js':'text/javascript','.wasm':'application/wasm'};
++let received;
++const server=createServer(async(req,res)=>{
++  if(req.url==='/query' && req.method==='POST') {
++    let body='';for await(const b of req)body+=b;
++    received=JSON.parse(body);res.setHeader('Content-Type','application/json');res.end(JSON.stringify({received:received.fingerprints.length}));return;
++  }
++  if(req.url==='/pcm') {res.end(raw);return;}
++  const p=resolve(root,'.'+new URL(req.url,'http://localhost').pathname);
++  if(!p.startsWith(root+sep)||!existsSync(p)){res.writeHead(404);res.end();return;}
++  res.setHeader('Content-Type',mime[extname(p)]??'application/octet-stream');res.end(readFileSync(p));
++});
++await new Promise(r=>server.listen(0,'127.0.0.1',r));
++let browser;
++try {
++  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH??chromium.executablePath(),headless:true,args:['--no-sandbox','--use-fake-ui-for-media-stream','--use-fake-device-for-media-stream']});
++  const page=await browser.newPage();
++  const errors=[];page.on('pageerror',e=>errors.push(e.message));
++  await page.goto(`http://127.0.0.1:${server.address().port}/wasm/remote.html`);
++  const result=await page.evaluate(async()=>{
++    const {extractPcm,submitQuery}=await import('./js/olaf_remote.js');
++    const pcm=new Float32Array(await (await fetch('/pcm')).arrayBuffer());
++    const a=await extractPcm(pcm),b=await extractPcm(pcm);
++    if(JSON.stringify(a)!==JSON.stringify(b))throw new Error('Independent worker sessions differ');
++    let invalidRejected=false;
++    try { await extractPcm(new Float32Array([NaN])); } catch { invalidRejected=true; }
++    if(!invalidRejected)throw new Error('Worker must reject non-finite PCM');
++    let httpRejected=false;
++    try { await submitQuery('/not-found',a); } catch { httpRejected=true; }
++    if(!httpRejected)throw new Error('HTTP failure must reject');
++    const reply=await submitQuery('/query',a);
++    return {count:a.fingerprints.length,reply,samples:pcm.length};
++  });
++  assert.ok(result.count>0);assert.equal(result.reply.received,result.count);
++  assert.equal(received.sampleRate,16000);assert.equal(received.stepSize,128);
++  assert.deepEqual(Object.keys(received).sort(),['fingerprints','indexVersion','sampleRate','stepSize']);
++  assert.ok(received.fingerprints.every(f=>Object.keys(f).sort().join(',')==='frame,hi,lo'));
++  console.log(`PASS Chromium WASM + dedicated worker + repeat sessions + HTTP transport: ${result.count} fingerprints; audio not included`);
++  await page.locator('#file').setInputFiles(clip);
++  await page.waitForFunction(()=>!document.querySelector('#send').disabled,{},{timeout:30000});
++  const decoded=JSON.parse(await page.locator('#output').innerText());
++  assert.ok(decoded.count>0);
++  console.log(`PASS Chromium MP3 decode + OfflineAudioContext resampling + worker: ${decoded.count} fingerprints`);
++  await page.locator('#endpoint').fill('/query');
++  await page.locator('#send').click();
++  await page.waitForFunction(()=>document.querySelector('#output').textContent.includes('received'));
++  const temp=mkdtempSync(resolve(tmpdir(),'olaf-remote-match-'));
++  try {
++    const rawPath=resolve(temp,'ref.raw');writeFileSync(rawPath,raw);mkdirSync(resolve(temp,'db'));
++    const input=received.fingerprints.map(f=>`${f.hi} ${f.lo} ${f.frame}`).join('\n')+'\n';
++    const matched=execFileSync(resolve('zig-out/bin/olaf-remote-match-reference'),[rawPath,resolve(temp,'db')],{input,stdio:['pipe','pipe','pipe']}).toString();
++    assert.ok(matched.includes('native-reference.wav'),'Browser resampled query must match native reference');
++    console.log('PASS browser-resampled fingerprints matched native OLAF reference using hash-only receiver');
++  } finally {rmSync(temp,{recursive:true,force:true});}
++
++  await page.locator('#record').click();
++  await page.waitForFunction(()=>!document.querySelector('#record').disabled,{},{timeout:30000});
++  assert.ok(!String(await page.locator('#output').innerText()).includes('failed'));
++  const microphone=JSON.parse(await page.locator('#output').innerText());
++  assert.ok(Number.isInteger(microphone.count));
++  console.log(`PASS Chromium simulated microphone + MediaRecorder + extraction: ${microphone.count} fingerprints (synthetic input, not recognition accuracy)`);
++  assert.deepEqual(errors,[]);
++} finally {await browser?.close();await new Promise(r=>server.close(r));}
+diff --git a/wasm/remote.html b/wasm/remote.html
+new file mode 100644
+index 0000000..decd2ab
+--- /dev/null
++++ b/wasm/remote.html
+@@ -0,0 +1,46 @@
++<!doctype html>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>OLAF browser fingerprint extraction</title>
++<style>body{font:16px system-ui;max-width:760px;margin:48px auto;padding:20px}button,input{margin:12px 0;padding:10px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f4f4;padding:20px}label{display:block}</style>
++<h1>Browser fingerprint extraction</h1>
++<p>Choose a clip up to 30 seconds or record 10 seconds. Audio is processed locally. Only pressing Send submits fingerprints to your endpoint.</p>
++<label>Audio clip <input id="file" type="file" accept="audio/*"></label>
++<button id="record">Record 10 seconds</button>
++<label>Recognition endpoint <input id="endpoint" placeholder="/api/recognition/query"></label>
++<button id="send" disabled>Send fingerprints</button>
++<pre id="output">Ready.</pre>
++<script type="module">
++import { extractAudioBlob, submitQuery } from './js/olaf_remote.js';
++const output=document.querySelector('#output'), file=document.querySelector('#file'), record=document.querySelector('#record'), send=document.querySelector('#send');
++let payload;
++async function extract(blob) {
++  payload=null; send.disabled=true; output.textContent='Extracting locally…';
++  payload=await extractAudioBlob(blob); send.disabled=false;
++  output.textContent=JSON.stringify({indexVersion:payload.indexVersion,count:payload.fingerprints.length,preview:payload.fingerprints.slice(0,3)},null,2);
++}
++async function busy(fn) {
++  record.disabled=true;file.disabled=true;
++  try { await fn(); } catch(e) { output.textContent=e.message; }
++  finally { record.disabled=false;file.disabled=false; }
++}
++file.onchange=()=>busy(()=>extract(file.files[0]));
++record.onclick=()=>busy(async()=>{
++  let stream;
++  try {
++    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
++    output.textContent='Recording 10 seconds…'; send.disabled=true; payload=null;
++    const recorder=new MediaRecorder(stream), chunks=[];
++    const blob=await new Promise((resolve,reject)=>{
++      recorder.ondataavailable=e=>{if(e.data.size) chunks.push(e.data)};
++      const timer=setTimeout(()=>{if(recorder.state!=='inactive') recorder.stop()},10000);
++      recorder.onerror=e=>{clearTimeout(timer);reject(e.error??new Error('Recording failed'))};
++      recorder.onstop=()=>{clearTimeout(timer);resolve(new Blob(chunks,{type:recorder.mimeType}))};
++      recorder.start();
++    });
++    stream.getTracks().forEach(t=>t.stop());
++    await extract(blob);
++  } finally { stream?.getTracks().forEach(t=>t.stop()); }
++});
++send.onclick=async()=>{send.disabled=true;try{output.textContent=JSON.stringify(await submitQuery(document.querySelector('#endpoint').value,payload),null,2)}catch(e){output.textContent=e.message}finally{send.disabled=!payload}};
++</script>

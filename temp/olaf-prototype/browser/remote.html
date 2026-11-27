@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OLAF browser fingerprint extraction</title>
+<style>body{font:16px system-ui;max-width:760px;margin:48px auto;padding:20px}button,input{margin:12px 0;padding:10px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f4f4;padding:20px}label{display:block}</style>
+<h1>Browser fingerprint extraction</h1>
+<p>Choose a clip up to 30 seconds or record 10 seconds. Audio is processed locally. Only pressing Send submits fingerprints to your endpoint.</p>
+<label>Audio clip <input id="file" type="file" accept="audio/*"></label>
+<button id="record">Record 10 seconds</button>
+<label>Recognition endpoint <input id="endpoint" placeholder="/api/recognition/query"></label>
+<button id="send" disabled>Send fingerprints</button>
+<pre id="output">Ready.</pre>
+<script type="module">
+import { extractAudioBlob, submitQuery } from './js/olaf_remote.js';
+const output=document.querySelector('#output'), file=document.querySelector('#file'), record=document.querySelector('#record'), send=document.querySelector('#send');
+let payload;
+async function extract(blob) {
+  payload=null; send.disabled=true; output.textContent='Extracting locally…';
+  payload=await extractAudioBlob(blob); send.disabled=false;
+  output.textContent=JSON.stringify({indexVersion:payload.indexVersion,count:payload.fingerprints.length,preview:payload.fingerprints.slice(0,3)},null,2);
+}
+async function busy(fn) {
+  record.disabled=true;file.disabled=true;
+  try { await fn(); } catch(e) { output.textContent=e.message; }
+  finally { record.disabled=false;file.disabled=false; }
+}
+file.onchange=()=>busy(()=>extract(file.files[0]));
+record.onclick=()=>busy(async()=>{
+  let stream;
+  try {
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    output.textContent='Recording 10 seconds…'; send.disabled=true; payload=null;
+    const recorder=new MediaRecorder(stream), chunks=[];
+    const blob=await new Promise((resolve,reject)=>{
+      recorder.ondataavailable=e=>{if(e.data.size) chunks.push(e.data)};
+      const timer=setTimeout(()=>{if(recorder.state!=='inactive') recorder.stop()},10000);
+      recorder.onerror=e=>{clearTimeout(timer);reject(e.error??new Error('Recording failed'))};
+      recorder.onstop=()=>{clearTimeout(timer);resolve(new Blob(chunks,{type:recorder.mimeType}))};
+      recorder.start();
+    });
+    stream.getTracks().forEach(t=>t.stop());
+    await extract(blob);
+  } finally { stream?.getTracks().forEach(t=>t.stop()); }
+});
+send.onclick=async()=>{send.disabled=true;try{output.textContent=JSON.stringify(await submitQuery(document.querySelector('#endpoint').value,payload),null,2)}catch(e){output.textContent=e.message}finally{send.disabled=!payload}};
+</script>
