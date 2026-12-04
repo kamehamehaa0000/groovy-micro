@@ -5,6 +5,8 @@ import os from "node:os";
 
 dotenv.config();
 
+const DEFAULT_DEV_CDN_URL = "https://pub-d2ff94b6e6924c22875a6799aa101a70.r2.dev";
+
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
@@ -17,11 +19,12 @@ const envSchema = z.object({
   R2_BUCKET_NAME: z.string().default("groovy-media"),
   // Override the S3 endpoint (local emulators / tests). Uses path-style addressing.
   R2_ENDPOINT: z.string().optional(),
-  CDN_BASE_URL: z.string().default("https://pub-d2ff94b6e6924c22875a6799aa101a70.r2.dev"),
+  CDN_BASE_URL: z.string().url().optional(),
 
-  // Concurrency & Scratch tuning
+  // Concurrency & Scratch tuning (tuned conservatively for small/shared VPS)
   CONCURRENCY: z.coerce.number().int().positive().default(1),
-  UPLOAD_CONCURRENCY: z.coerce.number().int().positive().default(32),
+  UPLOAD_CONCURRENCY: z.coerce.number().int().positive().default(8),
+  FFMPEG_THREADS: z.coerce.number().int().min(0).max(64).default(0),
   TEMP_DIR: z.string().default(path.join(os.tmpdir(), "groovy-transcoder")),
 
   // Timeouts (milliseconds). Every external process / network call is bounded.
@@ -44,7 +47,12 @@ if (!parsed.success) {
   process.exit(1);
 }
 
+if (parsed.data.NODE_ENV === "production" && !parsed.data.CDN_BASE_URL) {
+  console.error("❌ CDN_BASE_URL must be explicitly set in production");
+  process.exit(1);
+}
+
 export const config = {
   ...parsed.data,
-  CDN_BASE_URL: parsed.data.CDN_BASE_URL.replace(/\/+$/, ""),
+  CDN_BASE_URL: (parsed.data.CDN_BASE_URL || DEFAULT_DEV_CDN_URL).replace(/\/+$/, ""),
 };

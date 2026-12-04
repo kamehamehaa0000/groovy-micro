@@ -22,7 +22,11 @@ import {
   closeReleaseQueue,
 } from './modules/catalog/catalog.queue'
 import { startOutboxRelay, stopOutboxRelay } from './lib/queue/outbox.relay'
-import { transcodeQueue } from './lib/queue/transcode.queue'
+import { closeTranscodeQueue } from './lib/queue/transcode.queue'
+import {
+  initTranscodeEventsSubscriber,
+  closeTranscodeEventsSubscriber,
+} from './lib/queue/transcode.events'
 import {
   subscriptionsRoutes,
   adminSubscriptionsRoutes,
@@ -179,6 +183,8 @@ export async function bootstrap(
     app.log.info('✅ Redis connected successfully')
     initReleaseWorker()
     app.log.info('✅ BullMQ Release Worker initialized')
+    await initTranscodeEventsSubscriber()
+    app.log.info('✅ Transcode cache-invalidation subscriber initialized')
     startOutboxRelay(10000)
     app.log.info('✅ Outbox Relay background poller initialized')
     startPlayCountFlushTimer(30000)
@@ -192,6 +198,7 @@ export async function bootstrap(
   app.addHook('onClose', async () => {
     stopOutboxRelay()
     stopPlayCountFlushTimer()
+    await closeTranscodeEventsSubscriber()
   })
 
   // 5. Start Server (if listen enabled)
@@ -224,7 +231,8 @@ for (const signal of signals) {
       })
       await app.close()
       await closeReleaseQueue()
-      await transcodeQueue.close()
+      await closeTranscodeEventsSubscriber()
+      await closeTranscodeQueue()
       await redis.quit()
       await pgClient.end()
       app.log.info('👋 Server shut down completed.')

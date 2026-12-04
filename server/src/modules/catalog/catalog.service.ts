@@ -1737,7 +1737,13 @@ export class CatalogService {
     const [song] = await db
       .select()
       .from(songs)
-      .where(and(eq(songs.id, songId), eq(songs.artistId, artist.id)))
+      .where(
+        and(
+          eq(songs.id, songId),
+          eq(songs.artistId, artist.id),
+          isNull(songs.deletedAt)
+        )
+      )
       .limit(1);
 
     if (!song) {
@@ -1759,17 +1765,20 @@ export class CatalogService {
       .where(eq(songs.id, songId));
 
     // Record outbox event
-    await db.insert(outboxEvents).values({
-      aggregateType: "SONG",
-      aggregateId: song.id,
-      eventType: "SONG_UPLOADED",
-      payload: {
-        songId: song.id,
-        rawAudioKey: song.rawAudioKey,
-        title: song.title,
-        artistId: artist.id,
-      },
-    });
+    const [outboxRow] = await db
+      .insert(outboxEvents)
+      .values({
+        aggregateType: "SONG",
+        aggregateId: song.id,
+        eventType: "SONG_UPLOADED",
+        payload: {
+          songId: song.id,
+          rawAudioKey: song.rawAudioKey,
+          title: song.title,
+          artistId: artist.id,
+        },
+      })
+      .returning({ id: outboxEvents.id });
 
     // Push to queue
     const jobId = await enqueueTranscodeJob({
@@ -1778,6 +1787,13 @@ export class CatalogService {
       title: song.title,
       artistId: artist.id,
     });
+
+    if (outboxRow?.id) {
+      await db
+        .update(outboxEvents)
+        .set({ publishedAt: new Date() })
+        .where(eq(outboxEvents.id, outboxRow.id));
+    }
 
     return {
       success: true,

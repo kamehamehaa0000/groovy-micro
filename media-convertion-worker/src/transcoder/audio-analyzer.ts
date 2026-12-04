@@ -230,6 +230,63 @@ export function computeWaveformPeaks(
 }
 
 /**
+ * Streams a raw `f32le` PCM file in fixed 64 KB chunks to compute normalized
+ * waveform peaks in O(1) memory, avoiding large RAM spikes on long tracks.
+ */
+export async function computeWaveformPeaksFromFile(
+  filePath: string,
+  points: number = 100
+): Promise<number[]> {
+  if (!fs.existsSync(filePath)) {
+    return Array.from({ length: points }, () => 0.2);
+  }
+
+  const stat = await fs.promises.stat(filePath);
+  const totalSamples = Math.floor(stat.size / 4);
+  if (totalSamples < points) {
+    return Array.from({ length: points }, () => 0.2);
+  }
+
+  const chunkSize = Math.floor(totalSamples / points);
+  const maxUsableSamples = points * chunkSize;
+  const peaks = new Float64Array(points);
+  let globalMax = 0.001;
+
+  const CHUNK_BYTES = 64 * 1024;
+  const readBuf = Buffer.allocUnsafe(CHUNK_BYTES + 4);
+  let carryLen = 0;
+  let sampleIdx = 0;
+
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    while (sampleIdx < maxUsableSamples) {
+      const { bytesRead } = await fh.read(readBuf, carryLen, CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+
+      const available = carryLen + bytesRead;
+      const alignedBytes = available - (available % 4);
+
+      for (let offset = 0; offset < alignedBytes && sampleIdx < maxUsableSamples; offset += 4) {
+        const abs = Math.abs(readBuf.readFloatLE(offset));
+        const p = Math.floor(sampleIdx / chunkSize);
+        if (abs > peaks[p]) peaks[p] = abs;
+        if (abs > globalMax) globalMax = abs;
+        sampleIdx++;
+      }
+
+      carryLen = available - alignedBytes;
+      if (carryLen > 0) {
+        readBuf.copy(readBuf, 0, alignedBytes, available);
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+
+  return Array.from(peaks, (val) => Math.round((val / globalMax) * 1000) / 1000);
+}
+
+/**
  * Extracts a normalized 100-point waveform array for rapid client visualization.
  */
 export async function extractWaveform(
@@ -252,11 +309,7 @@ export async function extractWaveform(
       }
     );
 
-    if (!fs.existsSync(rawPath)) {
-      return Array.from({ length: points }, () => 0.2);
-    }
-
-    return computeWaveformPeaks(bufferToFloat32(fs.readFileSync(rawPath)), points);
+    return await computeWaveformPeaksFromFile(rawPath, points);
   } finally {
     fs.rmSync(artifactsDir, { recursive: true, force: true });
   }
@@ -423,25 +476,19 @@ export function buildAnalysisPlans(
 /**
  * Turns the raw artifacts produced by an analysis pass into the final metrics.
  */
-export function interpretAnalysisArtifacts(
+export async function interpretAnalysisArtifacts(
   artifacts: AnalysisArtifacts,
   probe: ProbeResult,
   stderr: string
-): AnalysisResult {
+): Promise<AnalysisResult> {
   const loudness = parseLoudnessSummary(stderr);
 
-  let waveform: number[] = Array.from({ length: 100 }, () => 0.2);
-  if (fs.existsSync(artifacts.waveformPath)) {
-    waveform = computeWaveformPeaks(
-      bufferToFloat32(fs.readFileSync(artifacts.waveformPath)),
-      100
-    );
-  }
+  const waveform = await computeWaveformPeaksFromFile(artifacts.waveformPath, 100);
 
   let detectedBpm: number | undefined;
   if (fs.existsSync(artifacts.bpmPath)) {
     const window = computeBpmWindow(probe.durationSeconds);
-    const samples = bufferToFloat32(fs.readFileSync(artifacts.bpmPath));
+    const samples = bufferToFloat32(await fs.promises.readFile(artifacts.bpmPath));
     const start = Math.floor(window.seekSeconds * BPM_SAMPLE_RATE);
     const end = Math.min(
       start + Math.floor(window.durationSeconds * BPM_SAMPLE_RATE),
@@ -506,7 +553,7 @@ export async function analyzeAudio(
       }
     );
 
-    return interpretAnalysisArtifacts(artifacts, probe, stderr).analysis;
+    return (await interpretAnalysisArtifacts(artifacts, probe, stderr)).analysis;
   } finally {
     fs.rmSync(artifactsDir, { recursive: true, force: true });
   }

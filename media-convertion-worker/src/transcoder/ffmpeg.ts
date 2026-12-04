@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { config } from "../config";
 import { resolveFfmpeg } from "../lib/ffmpeg-resolver";
 import { runProcess } from "../lib/ffmpeg-process";
 
@@ -36,6 +37,7 @@ export interface FfmpegPipelineOptions {
   segmentDurationSeconds?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  threads?: number;
 }
 
 export interface FfmpegPipelineResult {
@@ -61,7 +63,8 @@ const DEFAULT_SEGMENT_DURATION_SECONDS = 6;
 export function buildFfmpegArgs(
   inputFilePath: string,
   plans: OutputPlan[],
-  segmentDurationSeconds: number = DEFAULT_SEGMENT_DURATION_SECONDS
+  segmentDurationSeconds: number = DEFAULT_SEGMENT_DURATION_SECONDS,
+  threads: number = 0
 ): string[] {
   // Count the number of `asplit` branches required.
   const branchCount = plans.reduce(
@@ -115,11 +118,18 @@ export function buildFfmpegArgs(
     // per-frame readings out of stderr.
     "-loglevel",
     needsLoudness ? "info" : "error",
+  ];
+
+  if (threads > 0) {
+    args.push("-threads", String(threads));
+  }
+
+  args.push(
     "-i",
     inputFilePath,
     "-filter_complex",
-    graphParts.join(";"),
-  ];
+    graphParts.join(";")
+  );
 
   for (const entry of resolved) {
     const plan = entry.plan;
@@ -194,7 +204,8 @@ export async function runFfmpegPipeline(
   const args = buildFfmpegArgs(
     inputFilePath,
     plans,
-    options.segmentDurationSeconds ?? DEFAULT_SEGMENT_DURATION_SECONDS
+    options.segmentDurationSeconds ?? DEFAULT_SEGMENT_DURATION_SECONDS,
+    options.threads ?? config.FFMPEG_THREADS
   );
 
   const result = await runProcess(ffmpegPath, args, {

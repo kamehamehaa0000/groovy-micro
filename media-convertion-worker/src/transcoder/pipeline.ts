@@ -83,7 +83,7 @@ export async function transcodeSong(
     );
   }
 
-  const { analysis } = interpretAnalysisArtifacts(artifacts, probe, stderr);
+  const { analysis } = await interpretAnalysisArtifacts(artifacts, probe, stderr);
 
   return { analysis, masterPlaylistPath, variantCount: variants.length };
 }

@@ -40,10 +40,32 @@ export const transcodeQueue = new Queue<TranscodeJobData>(
 
 /**
  * Enqueues an audio transcode job to the BullMQ media-transcode queue.
+ * Deduplicates active/waiting jobs by songId, while removing completed/failed
+ * jobs so retries and on-demand re-transcodes always enqueue cleanly.
  */
-export async function enqueueTranscodeJob(data: TranscodeJobData): Promise<string> {
-  const job = await transcodeQueue.add(`transcode-${data.songId}`, data, {
-    jobId: `song-${data.songId}`, // Deterministic deduplication
+export async function enqueueTranscodeJob(
+  data: TranscodeJobData,
+  queue: Queue<TranscodeJobData> = transcodeQueue
+): Promise<string> {
+  const jobId = `song-${data.songId}`;
+  const existing = await queue.getJob(jobId);
+
+  if (existing) {
+    const state = await existing.getState();
+    if (state === "completed" || state === "failed") {
+      await existing.remove().catch(() => {});
+    } else {
+      return existing.id!;
+    }
+  }
+
+  const job = await queue.add(`transcode-${data.songId}`, data, {
+    jobId,
   });
   return job.id!;
+}
+
+export async function closeTranscodeQueue(): Promise<void> {
+  await transcodeQueue.close().catch(() => {});
+  await queueConnection.quit().catch(() => {});
 }

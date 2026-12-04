@@ -13,10 +13,11 @@ import {
   parseLoudnessSummary,
   computeBpmWindow,
   computeWaveformPeaks,
+  computeWaveformPeaksFromFile,
   detectBpmFromPcm,
   bufferToFloat32,
 } from "../src/transcoder/audio-analyzer";
-import { transcodeToHls } from "../src/transcoder/ffmpeg";
+import { buildFfmpegArgs, transcodeToHls } from "../src/transcoder/ffmpeg";
 import { transcodeSong } from "../src/transcoder/pipeline";
 import { db, songs } from "../src/lib/db";
 import { eq } from "drizzle-orm";
@@ -265,5 +266,30 @@ describe("Media Transcoder Worker Test Suite", () => {
 
     // Clean up test song
     await db.delete(songs).where(eq(songs.id, testSongId));
+  });
+
+  it("15. Streaming Waveform Peaks match in-memory computeWaveformPeaks across 64KB chunks", async () => {
+    const sampleCount = 40_000; // 160 KB (> 2x 64 KB read chunks)
+    const floats = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      floats[i] = Math.sin(i * 0.05) * ((i % 997) / 997);
+    }
+
+    const pcmPath = path.join(testDir, "stream_peaks.f32");
+    fs.writeFileSync(pcmPath, Buffer.from(floats.buffer));
+
+    const expected = computeWaveformPeaks(floats, 100);
+    const actual = await computeWaveformPeaksFromFile(pcmPath, 100);
+    expect(actual).toEqual(expected);
+  });
+
+  it("16. buildFfmpegArgs includes -threads when configured > 0", () => {
+    const noThreadsArgs = buildFfmpegArgs("in.flac", [{ kind: "loudness" }], 6, 0);
+    expect(noThreadsArgs).not.toContain("-threads");
+
+    const twoThreadsArgs = buildFfmpegArgs("in.flac", [{ kind: "loudness" }], 6, 2);
+    const idx = twoThreadsArgs.indexOf("-threads");
+    expect(idx).toBeGreaterThan(-1);
+    expect(twoThreadsArgs[idx + 1]).toBe("2");
   });
 });

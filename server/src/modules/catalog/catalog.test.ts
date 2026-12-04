@@ -7,6 +7,14 @@ import { ArtistsService } from "../artists/artists.service";
 import { cacheKeys } from "../../lib/cache";
 import { backfillArtistRoles } from "../../../scripts/backfill-artist-roles";
 import { executePublishRelease, closeReleaseQueue } from "./catalog.queue";
+import { Queue, Worker } from "bullmq";
+import Redis from "ioredis";
+import {
+  enqueueTranscodeJob,
+  closeTranscodeQueue,
+  type TranscodeJobData,
+} from "../../lib/queue/transcode.queue";
+import { handleSongTranscodedEvent } from "../../lib/queue/transcode.events";
 
 async function createTestArtistUser(name: string, stageName: string) {
   const email = `cat_test_${Date.now()}_${Math.random().toString(36).slice(2, 7)}@groovy.test`;
@@ -805,6 +813,85 @@ async function runCatalogTests() {
     }
     console.log("   ✅ Converted album verified present in listener library savedAlbums\n");
 
+    // =========================================================================
+    // STAGE 10: Transcode Queue Retry Unblocking & song:transcoded Cache Invalidation
+    // =========================================================================
+    console.log("🔟 Testing Transcode Queue Failed-Job Recovery & Cache Invalidation...");
+    const testTranscodeSongId = crypto.randomUUID();
+    const testQueueName = `media-transcode-test-${Date.now()}`;
+    const queueConn = new Redis(process.env.REDIS_URL || "redis://localhost:6379", {
+      maxRetriesPerRequest: null,
+      enableReadyCheck: false,
+    });
+    const workerConn = new Redis(process.env.REDIS_URL || "redis://localhost:6379", {
+      maxRetriesPerRequest: null,
+      enableReadyCheck: false,
+    });
+    const tempQueue = new Queue<TranscodeJobData>(testQueueName, { connection: queueConn });
+    const tempWorker = new Worker<TranscodeJobData>(
+      testQueueName,
+      async () => {
+        throw new Error("Simulated FFmpeg failure");
+      },
+      { connection: workerConn }
+    );
+
+    try {
+      await tempWorker.waitUntilReady();
+      const failedPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for failed job")), 5000);
+        tempWorker.on("failed", (job) => {
+          if (job?.data?.songId === testTranscodeSongId) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      await tempQueue.add(
+        `transcode-${testTranscodeSongId}`,
+        { songId: testTranscodeSongId, rawAudioKey: "audio/raw/test.wav" },
+        { jobId: `song-${testTranscodeSongId}`, attempts: 1 }
+      );
+      await failedPromise;
+      await tempWorker.close(true);
+
+      const reQueuedId = await enqueueTranscodeJob(
+        {
+          songId: testTranscodeSongId,
+          rawAudioKey: "audio/raw/test.wav",
+        },
+        tempQueue
+      );
+      const reQueuedJob = await tempQueue.getJob(reQueuedId);
+      const reQueuedState = await reQueuedJob?.getState();
+      if (!reQueuedJob || reQueuedState === "failed") {
+        throw new Error(`Expected failed transcode job to be replaced, got state=${reQueuedState}`);
+      }
+      console.log("   ✅ enqueueTranscodeJob cleanly replaces prior failed job for re-transcodes");
+    } finally {
+      await tempWorker.close(true).catch(() => {});
+      await tempQueue.obliterate({ force: true }).catch(() => {});
+      await tempQueue.close().catch(() => {});
+      await workerConn.quit().catch(() => {});
+      await queueConn.quit().catch(() => {});
+    }
+
+    // Verify handleSongTranscodedEvent invalidates cached song + album keys
+    await redis.set(`groovy:catalog:song:${scheduledTrackId}`, JSON.stringify({ stale: true }), "EX", 60);
+    await redis.set(`groovy:catalog:album:${scheduledAlbum.id}`, JSON.stringify({ stale: true }), "EX", 60);
+    await handleSongTranscodedEvent({
+      songId: scheduledTrackId,
+      albumId: scheduledAlbum.id,
+      status: "READY",
+    });
+    const songStillCached = await redis.get(`groovy:catalog:song:${scheduledTrackId}`);
+    const albumStillCached = await redis.get(`groovy:catalog:album:${scheduledAlbum.id}`);
+    if (songStillCached !== null || albumStillCached !== null) {
+      throw new Error("Expected song and album caches to be invalidated on song:transcoded event");
+    }
+    console.log("   ✅ song:transcoded handler invalidated stale song & album Redis caches\n");
+
     console.log("🎉 ALL CATALOG (ALBUMS, SONGS, CREDITS, SOFT-DELETE, LIKES, SCHEDULED RELEASES & PRE-SAVES) TESTS PASSED! 🚀\n");
   } finally {
     // Cleanup created users, outbox events, and cascaded profiles / catalog
@@ -817,6 +904,7 @@ async function runCatalogTests() {
       console.log(`🧹 Cleaned up ${createdUserIds.length} test users, outbox events & associated catalog data.`);
     }
     await closeReleaseQueue();
+    await closeTranscodeQueue();
   }
 }
 
@@ -824,6 +912,7 @@ runCatalogTests()
   .then(async () => {
     await app.close();
     await closeReleaseQueue();
+    await closeTranscodeQueue();
     await redis.quit();
     await pgClient.end();
     process.exit(0);
@@ -833,6 +922,7 @@ runCatalogTests()
     try {
       await app.close();
       await closeReleaseQueue();
+      await closeTranscodeQueue();
       await redis.quit();
       await pgClient.end();
     } catch {}
