@@ -10,7 +10,8 @@ import {
 import { eq } from "drizzle-orm";
 import { AuthService } from "../auth/auth.service";
 import { requireAuth } from "../auth/auth.guards";
-import { requireEntitlement, attachEntitlements } from "./subscriptions.guards";
+import { requireEntitlement, attachEntitlements, subscriptionsService } from "./subscriptions.guards";
+import { cacheKeys } from "../../lib/cache";
 
 // Register test routes BEFORE bootstrap() freezes routing table
 app.get(
@@ -92,6 +93,7 @@ async function runTests() {
   let listenerUserId = "";
   let newFeatureKey = "";
   let customPlanId = "";
+  let yearlyPlanId = "";
 
   try {
     // 1. Setup Admin User & Listener User
@@ -414,15 +416,226 @@ async function runTests() {
     }
     console.log("   ✅ Status 403 Forbidden: Lossless access revoked immediately after downgrade");
 
+    // =========================================================================
+    // 6. EXPIRATION ENFORCEMENT, YEARLY INTERVAL & SHORT-TTL CACHING
+    // =========================================================================
+    console.log("\n🔟 Testing Period Expiration, Near-Expiry Redis TTL Capping & Yearly Interval...");
+    yearlyPlanId = `pro_annual_${Date.now()}`;
+    const createYearPlanRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/subscriptions/plans",
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: {
+        id: yearlyPlanId,
+        name: "Groovy Annual Pro",
+        priceCents: 9999,
+        currency: "USD",
+        interval: "year",
+        features: {
+          max_bitrate_kbps: 320,
+          lossless: true,
+          can_host_jam: true,
+          max_jam_participants: 15,
+          ad_free: true,
+        },
+        isActive: true,
+      },
+    });
+    if (createYearPlanRes.statusCode !== 201) {
+      throw new Error(`Failed to create annual plan: ${createYearPlanRes.body}`);
+    }
+
+    const upgradeYearRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/subscriptions/upgrade",
+      headers: { authorization: `Bearer ${listenerToken}` },
+      payload: { planId: yearlyPlanId },
+    });
+    if (upgradeYearRes.statusCode !== 200) {
+      throw new Error(`Failed to upgrade to annual plan: ${upgradeYearRes.body}`);
+    }
+    const yearSub = JSON.parse(upgradeYearRes.body).subscription;
+    const yearEndMs = new Date(yearSub.currentPeriodEnd).getTime();
+    const minExpectedMs = Date.now() + 330 * 24 * 60 * 60 * 1000;
+    if (!yearSub.currentPeriodEnd || yearEndMs < minExpectedMs) {
+      throw new Error(`Expected ~1 year currentPeriodEnd, got ${yearSub.currentPeriodEnd}`);
+    }
+
+    // Verify cached entry expires right at currentPeriodEnd when expiring soon (+12s)
+    const soonEnd = new Date(Date.now() + 12_000);
+    await db
+      .update(userSubscriptions)
+      .set({ currentPeriodEnd: soonEnd })
+      .where(eq(userSubscriptions.userId, listenerUserId));
+    await redis.del(
+      cacheKeys.subscriptions.userMeta(listenerUserId),
+      cacheKeys.subscriptions.userEntitlements(listenerUserId),
+      cacheKeys.subscriptions.userEntitlementsSet(listenerUserId)
+    );
+    await subscriptionsService.getUserEntitlements(listenerUserId);
+    const shortTtl = await redis.ttl(cacheKeys.subscriptions.userEntitlementsSet(listenerUserId));
+    if (shortTtl <= 0 || shortTtl > 12) {
+      throw new Error(`Expected entitlements Set TTL capped <= 12s, got ${shortTtl}s`);
+    }
+
+    // Expire currentPeriodEnd in DB AND test stale-cache rejection
+    const stalePayload = await redis.get(cacheKeys.subscriptions.userEntitlements(listenerUserId));
+    if (!stalePayload) throw new Error("Expected cached entitlements JSON");
+    const parsedStale = JSON.parse(stalePayload);
+    parsedStale.currentPeriodEnd = new Date(Date.now() - 5_000).toISOString();
+    await redis.set(
+      cacheKeys.subscriptions.userEntitlements(listenerUserId),
+      JSON.stringify(parsedStale),
+      "EX",
+      300
+    );
+    await db
+      .update(userSubscriptions)
+      .set({ currentPeriodEnd: new Date(Date.now() - 5_000) })
+      .where(eq(userSubscriptions.userId, listenerUserId));
+
+    const expiredMeRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/subscriptions/me",
+      headers: { authorization: `Bearer ${listenerToken}` },
+    });
+    const expiredMe = JSON.parse(expiredMeRes.body);
+    if (expiredMe.planId !== "free" || expiredMe.features.lossless !== false) {
+      throw new Error(`Expected expired subscription to fall back to free, got ${expiredMeRes.body}`);
+    }
+    const expiredLossless = await app.inject({
+      method: "GET",
+      url: "/test/entitled/lossless",
+      headers: { authorization: `Bearer ${listenerToken}` },
+    });
+    if (expiredLossless.statusCode !== 403) {
+      throw new Error(`Expected 403 for expired subscription, got ${expiredLossless.statusCode}`);
+    }
+    console.log("   ✅ Annual interval, near-expiry TTL cap, and expired period fallback to 'free' verified");
+
+    // =========================================================================
+    // 7. ADMIN PROPAGATION, FEATURE REMOVAL (null) & DEACTIVATION
+    // =========================================================================
+    console.log("\n1️⃣1️⃣ Testing Admin Plan Propagation, Feature Removal (null), & Feature Deactivation...");
+    // Switch listener to customPlanId and warm Redis cache
+    await app.inject({
+      method: "POST",
+      url: "/api/v1/subscriptions/upgrade",
+      headers: { authorization: `Bearer ${listenerToken}` },
+      payload: { planId: customPlanId },
+    });
+    const warmBefore = await app.inject({
+      method: "GET",
+      url: "/api/v1/subscriptions/me",
+      headers: { authorization: `Bearer ${listenerToken}` },
+    });
+    if (JSON.parse(warmBefore.body).features[newFeatureKey] !== true) {
+      throw new Error(`Expected ${newFeatureKey}=true on ${customPlanId}`);
+    }
+
+    // Update plan: bump max_jam_participants to 40 and remove custom feature via null
+    const patchPlanRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/subscriptions/plans/${customPlanId}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: {
+        features: {
+          max_jam_participants: 40,
+          [newFeatureKey]: null,
+        },
+      },
+    });
+    if (patchPlanRes.statusCode !== 200) {
+      throw new Error(`Admin plan patch failed: ${patchPlanRes.body}`);
+    }
+    const afterPlanPatch = JSON.parse(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/v1/subscriptions/me",
+          headers: { authorization: `Bearer ${listenerToken}` },
+        })
+      ).body
+    );
+    if (
+      afterPlanPatch.features.max_jam_participants !== 40 ||
+      afterPlanPatch.features[newFeatureKey] !== false
+    ) {
+      throw new Error(`Expected propagated plan update & null feature removal, got ${JSON.stringify(afterPlanPatch.features)}`);
+    }
+
+    // Deactivate the custom feature definition -> disappears completely from resolved features
+    const delFeatRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/admin/subscriptions/features/${newFeatureKey}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    if (delFeatRes.statusCode !== 200) {
+      throw new Error(`Admin delete feature failed: ${delFeatRes.body}`);
+    }
+    const afterFeatDelete = JSON.parse(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/v1/subscriptions/me",
+          headers: { authorization: `Bearer ${listenerToken}` },
+        })
+      ).body
+    );
+    if (newFeatureKey in afterFeatDelete.features) {
+      throw new Error(`Deactivated feature '${newFeatureKey}' leaked into resolved entitlements!`);
+    }
+    console.log("   ✅ Admin plan edits, null feature removal, and deactivated feature exclusion propagated to cached user");
+
+    // =========================================================================
+    // 8. NUMERIC ENTITLEMENT CONSISTENCY & ACCURATE ADMIN ERROR STATUS CODES
+    // =========================================================================
+    console.log("\n1️⃣2️⃣ Testing Numeric hasEntitlement Cache Consistency & Admin Status Codes...");
+    await redis.del(
+      cacheKeys.subscriptions.userMeta(listenerUserId),
+      cacheKeys.subscriptions.userEntitlements(listenerUserId),
+      cacheKeys.subscriptions.userEntitlementsSet(listenerUserId)
+    );
+    const bitrateMiss = await subscriptionsService.hasEntitlement(listenerUserId, "max_bitrate_kbps");
+    const bitrateHit = await subscriptionsService.hasEntitlement(listenerUserId, "max_bitrate_kbps");
+    if (bitrateMiss !== true || bitrateHit !== true) {
+      throw new Error(`Expected consistent true across cache miss (${bitrateMiss}) and 1-RTT Lua hit (${bitrateHit})`);
+    }
+
+    const dupPlanRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/subscriptions/plans",
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { id: customPlanId, name: "Duplicate", priceCents: 100 },
+    });
+    if (dupPlanRes.statusCode !== 409) {
+      throw new Error(`Expected 409 Conflict for duplicate plan ID, got ${dupPlanRes.statusCode}`);
+    }
+
+    const missingPlanRes = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/admin/subscriptions/plans/missing_plan_xyz",
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { name: "Nope" },
+    });
+    if (missingPlanRes.statusCode !== 404) {
+      throw new Error(`Expected 404 Not Found for missing plan, got ${missingPlanRes.statusCode}`);
+    }
+
+    const missingFeatRes = await app.inject({
+      method: "PATCH",
+      url: "/api/v1/admin/subscriptions/features/missing_feat_xyz",
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { name: "Nope" },
+    });
+    if (missingFeatRes.statusCode !== 404) {
+      throw new Error(`Expected 404 Not Found for missing feature, got ${missingFeatRes.statusCode}`);
+    }
+    console.log("   ✅ Numeric entitlement cache parity & 404/409 admin HTTP status codes verified");
+
     console.log("\n🎉 ALL SUBSCRIPTION & DYNAMIC ENTITLEMENTS TESTS PASSED! 🚀\n");
   } finally {
     console.log("🧹 Cleaning up subscription test records...");
-    if (customPlanId) {
-      await db.delete(subscriptionPlans).where(eq(subscriptionPlans.id, customPlanId));
-    }
-    if (newFeatureKey) {
-      await db.delete(planFeatureDefinitions).where(eq(planFeatureDefinitions.key, newFeatureKey));
-    }
     if (listenerUserId) {
       await db.delete(outboxEvents).where(eq(outboxEvents.aggregateId, listenerUserId));
       await db.delete(users).where(eq(users.id, listenerUserId));
@@ -431,6 +644,24 @@ async function runTests() {
       await db.delete(outboxEvents).where(eq(outboxEvents.aggregateId, adminUserId));
       await db.delete(users).where(eq(users.id, adminUserId));
     }
+    if (yearlyPlanId) {
+      await db.delete(subscriptionPlans).where(eq(subscriptionPlans.id, yearlyPlanId));
+      await redis.del(cacheKeys.subscriptions.plan(yearlyPlanId));
+    }
+    if (customPlanId) {
+      await db.delete(subscriptionPlans).where(eq(subscriptionPlans.id, customPlanId));
+      await redis.del(cacheKeys.subscriptions.plan(customPlanId));
+    }
+    if (newFeatureKey) {
+      await db.delete(planFeatureDefinitions).where(eq(planFeatureDefinitions.key, newFeatureKey));
+      await redis.del(cacheKeys.subscriptions.feature(newFeatureKey));
+    }
+    await redis.del(
+      cacheKeys.subscriptions.plansActive(),
+      cacheKeys.subscriptions.plansAll(),
+      cacheKeys.subscriptions.featuresActive(),
+      cacheKeys.subscriptions.featuresAll()
+    );
     await app.close();
     await redis.quit();
     await pgClient.end();

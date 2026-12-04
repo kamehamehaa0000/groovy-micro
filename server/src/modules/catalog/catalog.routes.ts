@@ -17,6 +17,22 @@ import { subscriptionsService } from "../subscriptions/subscriptions.guards";
 
 const catalogService = new CatalogService();
 
+function capHlsManifestUrl(
+  hlsManifestUrl: string | null | undefined,
+  maxBitrateKbps: number
+): string | null {
+  if (!hlsManifestUrl) return null;
+  if (maxBitrateKbps >= 320) return hlsManifestUrl;
+  const targetVariant = maxBitrateKbps >= 192 ? "192k" : "128k";
+  if (/\/master\.m3u8(\?.*)?$/i.test(hlsManifestUrl)) {
+    return hlsManifestUrl.replace(
+      /\/master\.m3u8(\?.*)?$/i,
+      `/${targetVariant}/index.m3u8$1`
+    );
+  }
+  return hlsManifestUrl;
+}
+
 /**
  * Albums API Routes (/api/v1/albums)
  */
@@ -439,9 +455,28 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      // Dynamic Entitlements Quality Gate (sub-0.5ms Redis SISMEMBER check)
+      // Dynamic Entitlements Quality & Bitrate Gate (cached Redis lookup)
       const query = request.query as { quality?: string; redirect?: string } | undefined;
-      const wantsLossless = query?.quality === "lossless" || query?.quality === "flac";
+      const requestedQuality = query?.quality?.toLowerCase();
+      const wantsLossless =
+        requestedQuality === "lossless" || requestedQuality === "flac";
+      const requiredRequestedBitrate =
+        requestedQuality === "320k" || requestedQuality === "high"
+          ? 320
+          : requestedQuality === "192k" || requestedQuality === "medium"
+            ? 192
+            : null;
+
+      let maxBitrateKbps = 128; // Anonymous / Free tier baseline cap
+      if (request.user) {
+        const bitrateVal = await subscriptionsService.getFeatureValue(
+          request.user.id,
+          "max_bitrate_kbps"
+        );
+        if (typeof bitrateVal === "number" && bitrateVal > 0) {
+          maxBitrateKbps = bitrateVal;
+        }
+      }
 
       if (wantsLossless) {
         if (!request.user) {
@@ -466,10 +501,31 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
             requiredFeature: "lossless",
           });
         }
+      } else if (requiredRequestedBitrate !== null && maxBitrateKbps < requiredRequestedBitrate) {
+        if (!request.user) {
+          return reply.status(401).send({
+            statusCode: 401,
+            error: "Unauthorized",
+            message: `Authentication required to stream at ${requiredRequestedBitrate} kbps`,
+          });
+        }
+        return reply.status(403).send({
+          statusCode: 403,
+          error: "Forbidden",
+          message: `Your current plan is capped at ${maxBitrateKbps} kbps. Upgrade your plan to unlock ${requiredRequestedBitrate} kbps audio.`,
+          code: "ENTITLEMENT_REQUIRED",
+          requiredFeature: "max_bitrate_kbps",
+        });
       }
 
-      const primaryStream = song.hlsManifestUrl || song.audioUrl || song.rawAudioKey;
-      const fallbackAudio = song.audioUrl || song.rawAudioKey;
+      const rawFallback = song.audioUrl || song.rawAudioKey;
+      const effectiveHlsUrl = wantsLossless
+        ? song.hlsManifestUrl
+        : capHlsManifestUrl(song.hlsManifestUrl, maxBitrateKbps);
+      const isBitrateCappedHls = Boolean(effectiveHlsUrl && maxBitrateKbps < 320 && !wantsLossless);
+      // Do not expose raw full-quality audio when a lower-tier HLS variant is available
+      const fallbackAudio = isBitrateCappedHls ? null : rawFallback;
+      const primaryStream = effectiveHlsUrl || fallbackAudio;
 
       // Direct stream redirect support for simple audio tags (?redirect=true)
       if (query?.redirect === "true" || query?.redirect === "1") {
@@ -486,9 +542,10 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(200).send({
         streamUrl: primaryStream,
         audioUrl: fallbackAudio,
-        hlsManifestUrl: song.hlsManifestUrl,
+        hlsManifestUrl: effectiveHlsUrl,
         processingStatus: song.processingStatus,
         quality: wantsLossless ? "lossless" : "standard",
+        maxBitrateKbps,
       });
     }
   );

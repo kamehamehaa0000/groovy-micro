@@ -7,6 +7,7 @@ import { ArtistsService } from "../../modules/artists/artists.service";
 import { CatalogService } from "../../modules/catalog/catalog.service";
 import { cacheManager, cacheKeys, likesCacheService, followsCacheService, presavesCacheService, entitlementsCacheService } from "./index";
 import { subscriptionsService } from "../../modules/subscriptions/subscriptions.guards";
+import { sweepOutboxEvents, MAX_OUTBOX_RETRIES } from "../queue/outbox.relay";
 
 async function runCacheTests() {
   console.log("\n========================================================");
@@ -37,18 +38,14 @@ async function runCacheTests() {
 
     const mockFetcher = async () => {
       fetcherCallCount++;
-      await new Promise((r) => setTimeout(r, 40)); // Simulated DB delay
+      await new Promise((r) => setTimeout(r, 250)); // Simulated slow VPS DB query (>60ms)
       return { value: 42, timestamp: Date.now() };
     };
 
-    // Trigger 5 concurrent calls
-    const results = await Promise.all([
-      cacheManager.getOrSet(testKey, mockFetcher, 60),
-      cacheManager.getOrSet(testKey, mockFetcher, 60),
-      cacheManager.getOrSet(testKey, mockFetcher, 60),
-      cacheManager.getOrSet(testKey, mockFetcher, 60),
-      cacheManager.getOrSet(testKey, mockFetcher, 60),
-    ]);
+    // Trigger 10 concurrent calls during a 250ms DB fetch
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => cacheManager.getOrSet(testKey, mockFetcher, 60))
+    );
 
     if (fetcherCallCount !== 1) {
       throw new Error(`Expected fetcher to be called once under concurrency, got ${fetcherCallCount}!`);
@@ -56,7 +53,7 @@ async function runCacheTests() {
     if (results.some((r) => r?.value !== 42)) {
       throw new Error("One or more concurrent cache requests failed to return correct data!");
     }
-    console.log("   ✅ Single-flight mutex lock ensured DB fetcher executed exactly ONCE across 5 concurrent requests!");
+    console.log("   ✅ Single-flight mutex lock ensured DB fetcher executed exactly ONCE across 10 concurrent slow (250ms) requests!");
 
     // Test Invalidation
     await cacheManager.invalidate(testKey);
@@ -429,16 +426,53 @@ async function runCacheTests() {
     }
     console.log("   ✅ Status 403 Forbidden: Sub-millisecond stream gate blocked Free lossless request.");
 
-    // Normal standard quality stream succeeds
+    // Normal standard quality stream succeeds and caps HLS bitrate according to plan
+    const hlsMasterUrl = `https://cdn.groovy.sound/audio/hls/${track1.id}/v1/master.m3u8`;
+    await db
+      .update(songs)
+      .set({ hlsManifestUrl: hlsMasterUrl, processingStatus: "READY" })
+      .where(eq(songs.id, track1.id));
+    await cacheManager.invalidate(cacheKeys.catalog.song(track1.id));
+    await cacheManager.invalidate(cacheKeys.catalog.album(album.id));
+
+    const anonStreamRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/songs/${track1.id}/stream`,
+    });
+    const anonStreamData = anonStreamRes.json();
+    if (
+      anonStreamRes.statusCode !== 200 ||
+      !anonStreamData.hlsManifestUrl?.endsWith("/128k/index.m3u8") ||
+      anonStreamData.audioUrl !== null ||
+      anonStreamData.maxBitrateKbps !== 128
+    ) {
+      throw new Error(`Expected anonymous user stream capped to 128k HLS, got: ${anonStreamRes.body}`);
+    }
+
     const stdStreamRes = await app.inject({
       method: "GET",
       url: `/api/v1/songs/${track1.id}/stream`,
       headers: { authorization: `Bearer ${listenerTokens.accessToken}` },
     });
-    if (stdStreamRes.statusCode !== 200) {
-      throw new Error(`Expected 200 for standard stream, got ${stdStreamRes.statusCode}`);
+    const stdStreamData = stdStreamRes.json();
+    if (
+      stdStreamRes.statusCode !== 200 ||
+      !stdStreamData.hlsManifestUrl?.endsWith("/128k/index.m3u8") ||
+      stdStreamData.audioUrl !== null ||
+      stdStreamData.maxBitrateKbps !== 128
+    ) {
+      throw new Error(`Expected Free user stream capped to 128k HLS, got: ${stdStreamRes.body}`);
     }
-    console.log("   ✅ Status 200 OK: Standard quality stream served without quality restriction.");
+
+    const freeHighRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/songs/${track1.id}/stream?quality=320k`,
+      headers: { authorization: `Bearer ${listenerTokens.accessToken}` },
+    });
+    if (freeHighRes.statusCode !== 403 || freeHighRes.json().requiredFeature !== "max_bitrate_kbps") {
+      throw new Error(`Expected 403 (max_bitrate_kbps) for Free ?quality=320k, got ${freeHighRes.body}`);
+    }
+    console.log("   ✅ Status 200 OK & 403 Gate: Free & anonymous users capped cleanly at 128 kbps HLS.");
 
     // 2. Upgrade user to Premium Individual
     await subscriptionsService.upgradeUserPlan(listenerUserId, "premium_individual");
@@ -457,7 +491,21 @@ async function runCacheTests() {
     }
     console.log("   ✅ Redis Set O(1) SISMEMBER fast check verified: 'lossless' = true for Premium user!");
 
-    // Premium user can stream with quality=flac
+    // Premium user receives full master.m3u8 (320 kbps ABR) and passes ?quality=320k & ?quality=flac
+    const premiumHighRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/songs/${track1.id}/stream?quality=320k`,
+      headers: { authorization: `Bearer ${listenerTokens.accessToken}` },
+    });
+    const premiumHighData = premiumHighRes.json();
+    if (
+      premiumHighRes.statusCode !== 200 ||
+      premiumHighData.hlsManifestUrl !== hlsMasterUrl ||
+      premiumHighData.maxBitrateKbps !== 320
+    ) {
+      throw new Error(`Expected 200 with full master.m3u8 for Premium 320k, got ${premiumHighRes.body}`);
+    }
+
     const premiumStreamRes = await app.inject({
       method: "GET",
       url: `/api/v1/songs/${track1.id}/stream?quality=flac`,
@@ -466,9 +514,9 @@ async function runCacheTests() {
     if (premiumStreamRes.statusCode !== 200) {
       throw new Error(`Expected 200 for Premium lossless stream, got ${premiumStreamRes.statusCode}`);
     }
-    console.log("   ✅ Status 200 OK: Sub-millisecond stream gate unlocked Hi-Fi FLAC for Premium subscriber!");
+    console.log("   ✅ Status 200 OK: Sub-millisecond stream gate unlocked 320 kbps & Hi-Fi FLAC for Premium subscriber!");
 
-    // 3. Downgrade back to Free and verify instant cache eviction
+    // 3. Downgrade back to Free and verify instant cache eviction + bitrate revert
     await subscriptionsService.upgradeUserPlan(listenerUserId, "free");
     const downgradedStreamRes = await app.inject({
       method: "GET",
@@ -478,7 +526,143 @@ async function runCacheTests() {
     if (downgradedStreamRes.statusCode !== 403) {
       throw new Error(`Expected 403 after downgrade, got ${downgradedStreamRes.statusCode}`);
     }
-    console.log("   ✅ Instant Invalidation Verified: Downgraded user immediately loses FLAC access.");
+    const downgradedStdRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/songs/${track1.id}/stream`,
+      headers: { authorization: `Bearer ${listenerTokens.accessToken}` },
+    });
+    if (!downgradedStdRes.json().hlsManifestUrl?.endsWith("/128k/index.m3u8")) {
+      throw new Error(`Expected downgraded stream to revert to 128k/index.m3u8, got ${downgradedStdRes.body}`);
+    }
+    console.log("   ✅ Instant Invalidation Verified: Downgraded user loses FLAC access and reverts to 128 kbps HLS.");
+
+    // -------------------------------------------------------------------------
+    // 9. CONCURRENT LIKE TOGGLES (ZERO DOUBLE-COUNT RACE) & PRESAVE ISOLATION
+    // -------------------------------------------------------------------------
+    console.log("\n9️⃣ Testing Concurrent Like Toggles & Presave/Like Set Isolation...");
+    // Fire 5 concurrent song like toggles (odd count -> exact net result must match DB row count)
+    await Promise.all([
+      likesCacheService.toggleSongLike(listenerUserId, track1.id),
+      likesCacheService.toggleSongLike(listenerUserId, track1.id),
+      likesCacheService.toggleSongLike(listenerUserId, track1.id),
+      likesCacheService.toggleSongLike(listenerUserId, track1.id),
+      likesCacheService.toggleSongLike(listenerUserId, track1.id),
+    ]);
+
+    const songLikeRows = await db
+      .select()
+      .from(songLikes)
+      .where(eq(songLikes.songId, track1.id));
+    const [songRowAfterRace] = await db
+      .select({ likesCount: songs.likesCount })
+      .from(songs)
+      .where(eq(songs.id, track1.id));
+    if (songRowAfterRace.likesCount !== songLikeRows.length) {
+      throw new Error(
+        `Double-count race detected on songs! rows=${songLikeRows.length}, likesCount=${songRowAfterRace.likesCount}`
+      );
+    }
+
+    // Fire 4 concurrent album like toggles (even count -> exact net result must match DB row count)
+    await Promise.all([
+      likesCacheService.toggleAlbumLike(listenerUserId, album.id),
+      likesCacheService.toggleAlbumLike(listenerUserId, album.id),
+      likesCacheService.toggleAlbumLike(listenerUserId, album.id),
+      likesCacheService.toggleAlbumLike(listenerUserId, album.id),
+    ]);
+    const albumLikeRows = await db
+      .select()
+      .from(albumLikes)
+      .where(eq(albumLikes.albumId, album.id));
+    const [albumRowAfterRace] = await db
+      .select({ likesCount: albums.likesCount })
+      .from(albums)
+      .where(eq(albums.id, album.id));
+    if (albumRowAfterRace.likesCount !== albumLikeRows.length) {
+      throw new Error(
+        `Double-count race detected on albums! rows=${albumLikeRows.length}, likesCount=${albumRowAfterRace.likesCount}`
+      );
+    }
+    console.log("   ✅ Concurrent song & album like toggles stayed 100% consistent with PostgreSQL rows!");
+
+    // Presave must NOT pollute userLikedAlbums Redis set
+    await presavesCacheService.preSaveAlbum(listenerUserId, upcomingAlbum.id);
+    const inLikedSetDuringPresave = await redis.sismember(
+      cacheKeys.social.userLikedAlbums(listenerUserId),
+      upcomingAlbum.id
+    );
+    if (inLikedSetDuringPresave !== 0) {
+      throw new Error("Presaved unreleased album polluted userLikedAlbums Redis set!");
+    }
+    await presavesCacheService.removePreSave(listenerUserId, upcomingAlbum.id);
+    console.log("   ✅ Presave-to-like Redis isolation verified (userLikedAlbums untouched until release day)");
+
+    // -------------------------------------------------------------------------
+    // 10. O(1) RECOMMENDATION VERSION BUMPS (ZERO SCAN LOOPS)
+    // -------------------------------------------------------------------------
+    console.log("\n🔟 Testing O(1) Global & Per-User Recommendation Cache Versioning...");
+    const globalVerBefore = Number(await cacheManager.getGlobalFeedVersion());
+    await cacheManager.invalidateGlobalDiscoveryFeeds();
+    const globalVerAfter = Number(await cacheManager.getGlobalFeedVersion());
+    if (globalVerAfter <= globalVerBefore) {
+      throw new Error(`Expected globalFeedVersion increment: before=${globalVerBefore}, after=${globalVerAfter}`);
+    }
+
+    const userVerBefore = await cacheManager.getRecVersionTag(listenerUserId);
+    await cacheManager.invalidateRecommendationsForUser(listenerUserId);
+    const userVerAfter = await cacheManager.getRecVersionTag(listenerUserId);
+    if (userVerAfter === userVerBefore) {
+      throw new Error(`Expected user rec version change, stayed '${userVerAfter}'`);
+    }
+    console.log(`   ✅ O(1) version bumps verified (global=${globalVerBefore}->${globalVerAfter}, user='${userVerBefore}'->'${userVerAfter}')`);
+
+    // -------------------------------------------------------------------------
+    // 11. OUTBOX RELAY MAX RETRIES & ATOMIC CLAIM
+    // -------------------------------------------------------------------------
+    console.log("\n1️⃣1️⃣ Testing Outbox Relay MAX_OUTBOX_RETRIES & SKIP LOCKED Dispatch...");
+    const oldCreatedAt = new Date(Date.now() - 20_000);
+    const [poisonEvent] = await db
+      .insert(outboxEvents)
+      .values({
+        aggregateType: "TEST",
+        aggregateId: listenerUserId,
+        eventType: "TEST_POISON_EVENT",
+        payload: {},
+        createdAt: oldCreatedAt,
+        retryCount: MAX_OUTBOX_RETRIES,
+      })
+      .returning();
+
+    const [validEvent] = await db
+      .insert(outboxEvents)
+      .values({
+        aggregateType: "TEST",
+        aggregateId: listenerUserId,
+        eventType: "TEST_NOOP_EVENT",
+        payload: {},
+        createdAt: oldCreatedAt,
+        retryCount: 0,
+      })
+      .returning();
+
+    await sweepOutboxEvents();
+
+    const [poisonAfter] = await db
+      .select()
+      .from(outboxEvents)
+      .where(eq(outboxEvents.id, poisonEvent.id));
+    const [validAfter] = await db
+      .select()
+      .from(outboxEvents)
+      .where(eq(outboxEvents.id, validEvent.id));
+
+    if (poisonAfter.retryCount !== MAX_OUTBOX_RETRIES || poisonAfter.publishedAt !== null) {
+      throw new Error(`Poison event should stay skipped past MAX_OUTBOX_RETRIES: ${JSON.stringify(poisonAfter)}`);
+    }
+    if (!validAfter.publishedAt) {
+      throw new Error(`Valid outbox event should have been published: ${JSON.stringify(validAfter)}`);
+    }
+    console.log("   ✅ Outbox Relay skipped exhausted poison event and published eligible event cleanly");
 
     console.log("\n🎉 ALL CACHING, HYBRID LIKES, FOLLOWS, PRE-SAVES & ENTITLEMENTS TESTS PASSED SUCCESSFULLY! 🚀\n");
   } finally {
@@ -490,10 +674,12 @@ async function runCacheTests() {
       for (const uid of uids) {
         await redis.del(
           cacheKeys.social.userLikedSongs(uid),
+          cacheKeys.social.userLikedAlbums(uid),
           cacheKeys.social.userFollowingArtists(uid),
           cacheKeys.social.userPreSavedAlbums(uid),
           cacheKeys.subscriptions.userEntitlements(uid),
-          cacheKeys.subscriptions.userEntitlementsSet(uid)
+          cacheKeys.subscriptions.userEntitlementsSet(uid),
+          cacheKeys.recommendations.userVersion(uid)
         );
       }
     }

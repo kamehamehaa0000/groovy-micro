@@ -6,7 +6,6 @@ import {
   boolean,
   timestamp,
   jsonb,
-  index,
   text,
 } from "drizzle-orm/pg-core";
 import { users } from "./users";
@@ -75,10 +74,7 @@ export const userSubscriptions = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
-  },
-  (table) => [
-    index("idx_user_subscriptions_user").on(table.userId),
-  ]
+  }
 );
 
 export type PlanFeatureDefinition = typeof planFeatureDefinitions.$inferSelect;

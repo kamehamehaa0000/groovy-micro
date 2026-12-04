@@ -219,17 +219,14 @@ export class LikesCacheService {
     if (isSongUnreleased) {
       if (song.albumId) {
         const isPreSaved = await presavesCacheService.isAlbumPreSaved(userId, song.albumId);
-        const songKey = cacheKeys.social.userLikedSongs(userId);
         if (isPreSaved) {
           const res = await presavesCacheService.removePreSave(userId, song.albumId);
-          await redis.srem(songKey, songId).catch(() => {});
           return {
             liked: false,
             likesCount: res.preSavesCount,
           };
         } else {
           const res = await presavesCacheService.preSaveAlbum(userId, song.albumId);
-          await redis.sadd(songKey, songId).catch(() => {});
           return {
             liked: true,
             likesCount: res.preSavesCount,
@@ -238,63 +235,89 @@ export class LikesCacheService {
       }
     }
 
-    const likedSet = await this.getUserLikedSongIds(userId);
-    const currentlyLiked = likedSet.has(songId);
+    const { liked, finalLikesCount } = await db.transaction(async (tx) => {
+      // Serialize concurrent toggles for the same (userId, songId)
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`like_song:${userId}:${songId}`}, 0))`
+      );
 
-    return await db.transaction(async (tx) => {
-      let finalLikesCount: number;
+      const deleted = await tx
+        .delete(songLikes)
+        .where(and(eq(songLikes.userId, userId), eq(songLikes.songId, songId)))
+        .returning({ songId: songLikes.songId });
 
-      if (currentlyLiked) {
-        await tx
-          .delete(songLikes)
-          .where(and(eq(songLikes.userId, userId), eq(songLikes.songId, songId)));
-
+      if (deleted.length > 0) {
         const [updated] = await tx
           .update(songs)
           .set({ likesCount: sql`GREATEST(0, ${songs.likesCount} - 1)` })
           .where(eq(songs.id, songId))
           .returning({ likesCount: songs.likesCount });
 
-        finalLikesCount = updated?.likesCount ?? 0;
-      } else {
-        await tx
-          .insert(songLikes)
-          .values({ userId, songId })
-          .onConflictDoNothing();
+        return {
+          liked: false,
+          finalLikesCount: updated?.likesCount ?? 0,
+        };
+      }
 
+      const inserted = await tx
+        .insert(songLikes)
+        .values({ userId, songId })
+        .onConflictDoNothing()
+        .returning({ songId: songLikes.songId });
+
+      if (inserted.length > 0) {
         const [updated] = await tx
           .update(songs)
           .set({ likesCount: sql`${songs.likesCount} + 1` })
           .where(eq(songs.id, songId))
           .returning({ likesCount: songs.likesCount });
 
-        finalLikesCount = updated?.likesCount ?? 1;
+        return {
+          liked: true,
+          finalLikesCount: updated?.likesCount ?? 1,
+        };
       }
 
-      // Update Redis In-Memory Set
-      const key = cacheKeys.social.userLikedSongs(userId);
-      try {
-        if (currentlyLiked) {
-          await redis.srem(key, songId);
-        } else {
-          await redis.sadd(key, songId);
-        }
-        await redis.expire(key, USER_LIKES_TTL_SEC);
-      } catch (err) {
-        console.warn(`[LikesCacheService] Redis set update failed for ${key}:`, err);
-      }
-
-      // Invalidate public song and parent album caches
-      await cacheManager.invalidateSong({
-        id: songId,
-        albumId: song.albumId,
-      });
+      const [existingSong] = await tx
+        .select({ likesCount: songs.likesCount })
+        .from(songs)
+        .where(eq(songs.id, songId))
+        .limit(1);
 
       return {
-        liked: !currentlyLiked,
-        likesCount: finalLikesCount,
+        liked: true,
+        finalLikesCount: existingSong?.likesCount ?? 1,
       };
     });
+
+    // Update Redis set & invalidate caches strictly AFTER DB commit
+    const key = cacheKeys.social.userLikedSongs(userId);
+    try {
+      const exists = await redis.exists(key);
+      if (exists) {
+        if (liked) {
+          await redis.srem(key, EMPTY_SENTINEL);
+          await redis.sadd(key, songId);
+        } else {
+          await redis.srem(key, songId);
+        }
+        await redis.expire(key, USER_LIKES_TTL_SEC);
+      } else {
+        await this.getUserLikedSongIds(userId);
+      }
+    } catch (err) {
+      console.warn(`[LikesCacheService] Redis set update failed for ${key}:`, err);
+    }
+
+    await cacheManager.invalidateSong({
+      id: songId,
+      albumId: song.albumId,
+    });
+
+    return {
+      liked,
+      likesCount: finalLikesCount,
+    };
   }
 
   /**
@@ -329,17 +352,14 @@ export class LikesCacheService {
 
     if (isAlbumUnreleased) {
       const isPreSaved = await presavesCacheService.isAlbumPreSaved(userId, albumId);
-      const albumKey = cacheKeys.social.userLikedAlbums(userId);
       if (isPreSaved) {
         const res = await presavesCacheService.removePreSave(userId, albumId);
-        await redis.srem(albumKey, albumId).catch(() => {});
         return {
           liked: false,
           likesCount: res.preSavesCount,
         };
       } else {
         const res = await presavesCacheService.preSaveAlbum(userId, albumId);
-        await redis.sadd(albumKey, albumId).catch(() => {});
         return {
           liked: true,
           likesCount: res.preSavesCount,
@@ -347,66 +367,87 @@ export class LikesCacheService {
       }
     }
 
-    const likedSet = await this.getUserLikedAlbumIds(userId);
-    const currentlyLiked = likedSet.has(albumId);
-
     const result = await db.transaction(async (tx) => {
-      let finalLikesCount: number;
+      // Serialize concurrent toggles for the same (userId, albumId)
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`like_album:${userId}:${albumId}`}, 0))`
+      );
 
-      if (currentlyLiked) {
-        await tx
-          .delete(albumLikes)
-          .where(and(eq(albumLikes.userId, userId), eq(albumLikes.albumId, albumId)));
+      const deleted = await tx
+        .delete(albumLikes)
+        .where(and(eq(albumLikes.userId, userId), eq(albumLikes.albumId, albumId)))
+        .returning({ albumId: albumLikes.albumId });
 
+      if (deleted.length > 0) {
         const [updated] = await tx
           .update(albums)
           .set({ likesCount: sql`GREATEST(0, ${albums.likesCount} - 1)` })
           .where(eq(albums.id, albumId))
           .returning({ likesCount: albums.likesCount });
 
-        finalLikesCount = updated?.likesCount ?? 0;
-      } else {
-        await tx
-          .insert(albumLikes)
-          .values({ userId, albumId })
-          .onConflictDoNothing();
+        return {
+          liked: false,
+          likesCount: updated?.likesCount ?? 0,
+        };
+      }
 
+      const inserted = await tx
+        .insert(albumLikes)
+        .values({ userId, albumId })
+        .onConflictDoNothing()
+        .returning({ albumId: albumLikes.albumId });
+
+      if (inserted.length > 0) {
         const [updated] = await tx
           .update(albums)
           .set({ likesCount: sql`${albums.likesCount} + 1` })
           .where(eq(albums.id, albumId))
           .returning({ likesCount: albums.likesCount });
 
-        finalLikesCount = updated?.likesCount ?? 1;
+        return {
+          liked: true,
+          likesCount: updated?.likesCount ?? 1,
+        };
       }
 
-      // Update Redis Set
-      const key = cacheKeys.social.userLikedAlbums(userId);
-      try {
-        if (currentlyLiked) {
-          await redis.srem(key, albumId);
-        } else {
-          await redis.sadd(key, albumId);
-        }
-        await redis.expire(key, USER_LIKES_TTL_SEC);
-      } catch (err) {
-        console.warn(`[LikesCacheService] Redis set update failed for ${key}:`, err);
-      }
-
-      // Invalidate public album cache
-      await cacheManager.invalidateAlbum({
-        id: album.id,
-        slug: album.slug,
-        artistId: album.artistId,
-      });
+      const [existingAlbum] = await tx
+        .select({ likesCount: albums.likesCount })
+        .from(albums)
+        .where(eq(albums.id, albumId))
+        .limit(1);
 
       return {
-        liked: !currentlyLiked,
-        likesCount: finalLikesCount,
+        liked: true,
+        likesCount: existingAlbum?.likesCount ?? 1,
       };
     });
 
-    if (currentlyLiked) {
+    // Update Redis Set & invalidate album cache strictly AFTER DB commit
+    const key = cacheKeys.social.userLikedAlbums(userId);
+    try {
+      const exists = await redis.exists(key);
+      if (exists) {
+        if (result.liked) {
+          await redis.srem(key, EMPTY_SENTINEL);
+          await redis.sadd(key, albumId);
+        } else {
+          await redis.srem(key, albumId);
+        }
+        await redis.expire(key, USER_LIKES_TTL_SEC);
+      } else {
+        await this.getUserLikedAlbumIds(userId);
+      }
+    } catch (err) {
+      console.warn(`[LikesCacheService] Redis set update failed for ${key}:`, err);
+    }
+
+    await cacheManager.invalidateAlbum({
+      id: album.id,
+      slug: album.slug,
+      artistId: album.artistId,
+    });
+
+    if (!result.liked) {
       await removePinForUser(userId, "ALBUM", albumId);
     }
 

@@ -45,4 +45,5 @@ export interface StreamResolution {
   hlsManifestUrl?: string | null;
   processingStatus?: string | null;
   quality?: "lossless" | "standard";
+  maxBitrateKbps?: number;
 }

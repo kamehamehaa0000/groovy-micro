@@ -24,7 +24,7 @@ import {
   userLibraryPlaylists,
   users,
 } from "../../db/schema";
-import { cacheKeys } from "../../lib/cache/keys";
+import { cacheKeys, cacheManager } from "../../lib/cache";
 import type {
   TasteProfile,
   ScoredRecommendationTrack,
@@ -118,7 +118,8 @@ export class RecommendationsService {
   // Integrates Playlists (+5.0), Likes (+3.0), and Completed Plays (+1.5)
   // =========================================================================
   async getUserTasteProfile(userId: string): Promise<TasteProfile> {
-    const cacheKey = cacheKeys.recommendations.tasteProfile(userId);
+    const ver = await cacheManager.getRecVersionTag(userId);
+    const cacheKey = cacheKeys.recommendations.tasteProfile(userId, ver);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -339,7 +340,8 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
-    const cacheKey = cacheKeys.recommendations.heavyRotation(userId, ctx.mode.toLowerCase());
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
+    const cacheKey = cacheKeys.recommendations.heavyRotation(userId, ctx.mode.toLowerCase(), ver);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -484,7 +486,8 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
-    const cacheKey = cacheKeys.recommendations.playlistAssisted(userId);
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
+    const cacheKey = cacheKeys.recommendations.playlistAssisted(userId, ver);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -685,7 +688,8 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
-    const cacheKey = cacheKeys.recommendations.forYou(userId, ctx.mode.toLowerCase());
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
+    const cacheKey = cacheKeys.recommendations.forYou(userId, ctx.mode.toLowerCase(), ver);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -926,7 +930,8 @@ export class RecommendationsService {
   ): Promise<any[]> {
     if (!userId) return [];
     const ctx = existingCtx || (await this.resolveContext(userId));
-    const cacheKey = cacheKeys.recommendations.radar(userId, ctx.mode.toLowerCase());
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
+    const cacheKey = cacheKeys.recommendations.radar(userId, ctx.mode.toLowerCase(), ver);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -1101,10 +1106,12 @@ export class RecommendationsService {
         ? ctxOrUserId
         : await this.resolveContext(typeof ctxOrUserId === "string" ? ctxOrUserId : null);
 
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.radio(
       seedSongId,
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1316,9 +1323,11 @@ export class RecommendationsService {
   // =========================================================================
   async getPersonalizedHomeFeed(userId?: string | null): Promise<PersonalizedHomeFeed> {
     const ctx = await this.resolveContext(userId);
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.homeFeed(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1397,9 +1406,11 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<any[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.newReleases(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1517,9 +1528,11 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.globalHits(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1653,9 +1666,11 @@ export class RecommendationsService {
     tracks: ScoredRecommendationTrack[];
   } | null> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.moreLikeArtist(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1875,9 +1890,11 @@ export class RecommendationsService {
     artists: SimilarArtistCard[];
   } | null> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.similarArtists(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -2117,7 +2134,8 @@ export class RecommendationsService {
 
     if (!seedArtist) return null;
 
-    const cacheKey = cacheKeys.recommendations.artistSimilar(seedArtist.id);
+    const globalVer = await cacheManager.getGlobalFeedVersion();
+    const cacheKey = cacheKeys.recommendations.artistSimilar(seedArtist.id, globalVer);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -2270,9 +2288,11 @@ export class RecommendationsService {
     tracks: ScoredRecommendationTrack[];
   } | null> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.moreLikeSong(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -2397,7 +2417,8 @@ export class RecommendationsService {
     userId: string,
     limit: number = 8
   ): Promise<UserPlaylistSummary[]> {
-    const cacheKey = cacheKeys.recommendations.userPlaylists(userId);
+    const ver = await cacheManager.getRecVersionTag(userId);
+    const cacheKey = cacheKeys.recommendations.userPlaylists(userId, ver);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -2456,9 +2477,11 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<RadioMixCard[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.radioMixes(
       ctx.userId,
-      ctx.mode.toLowerCase()
+      ctx.mode.toLowerCase(),
+      ver
     );
     try {
       const cached = await redis.get(cacheKey);

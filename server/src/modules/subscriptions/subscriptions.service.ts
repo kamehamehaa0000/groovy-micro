@@ -1,4 +1,4 @@
-import { eq, and, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { db } from "../../db";
 import {
   subscriptionPlans,
@@ -6,17 +6,23 @@ import {
   planFeatureDefinitions,
   outboxEvents,
   type SubscriptionPlan,
-  type UserSubscription,
   type PlanFeatureDefinition,
 } from "../../db/schema";
 import { redis } from "../../index";
 import { cacheKeys, cacheManager, entitlementsCacheService } from "../../lib/cache";
+import { computeEntitlementCacheTtlSec } from "../../lib/cache/entitlements-cache.service";
 import type {
   CreateFeatureDefinitionInput,
   UpdateFeatureDefinitionInput,
   CreatePlanInput,
   UpdatePlanInput,
 } from "./subscriptions.schemas";
+
+function httpError(statusCode: number, message: string): Error {
+  const err = new Error(message);
+  (err as any).statusCode = statusCode;
+  return err;
+}
 
 export interface UserEntitlementsResult {
   planId: string;
@@ -37,8 +43,11 @@ export class SubscriptionsService {
 
   private async invalidatePlanCache(planId?: string) {
     try {
-      const keys = ["plans:active", "plans:all"];
-      if (planId) keys.push(`plan:${planId}`);
+      const keys = [
+        cacheKeys.subscriptions.plansActive(),
+        cacheKeys.subscriptions.plansAll(),
+      ];
+      if (planId) keys.push(cacheKeys.subscriptions.plan(planId));
       await redis.del(...keys);
     } catch (err) {
       console.warn("Redis plan cache invalidation warning:", err);
@@ -47,8 +56,11 @@ export class SubscriptionsService {
 
   private async invalidateFeatureCache(key?: string) {
     try {
-      const keys = ["features:active", "features:all"];
-      if (key) keys.push(`feature:${key}`);
+      const keys = [
+        cacheKeys.subscriptions.featuresActive(),
+        cacheKeys.subscriptions.featuresAll(),
+      ];
+      if (key) keys.push(cacheKeys.subscriptions.feature(key));
       await redis.del(...keys);
     } catch (err) {
       console.warn("Redis feature cache invalidation warning:", err);
@@ -65,6 +77,37 @@ export class SubscriptionsService {
     }
   }
 
+  /**
+   * Invalidates cached entitlements & self-profiles for users affected by admin plan/feature changes.
+   */
+  private async invalidateUsersOnPlanOrCatalog(planId?: string) {
+    try {
+      const rows = planId
+        ? await db
+            .select({ userId: userSubscriptions.userId })
+            .from(userSubscriptions)
+            .where(eq(userSubscriptions.planId, planId))
+        : await db.select({ userId: userSubscriptions.userId }).from(userSubscriptions);
+
+      const BATCH_SIZE = 500;
+      for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+        const chunk = rows.slice(i, i + BATCH_SIZE);
+        const pipeline = redis.pipeline();
+        for (const { userId } of chunk) {
+          pipeline.del(
+            cacheKeys.subscriptions.userMeta(userId),
+            cacheKeys.subscriptions.userEntitlements(userId),
+            cacheKeys.subscriptions.userEntitlementsSet(userId),
+            cacheKeys.profile.self(userId)
+          );
+        }
+        await pipeline.exec();
+      }
+    } catch (err) {
+      console.warn("Batch user subscription cache invalidation warning:", err);
+    }
+  }
+
   // =========================================================================
   // 1. FEATURE DEFINITIONS (FEATURE CATALOG / REGISTRY)
   // =========================================================================
@@ -73,7 +116,9 @@ export class SubscriptionsService {
    * Lists all feature definitions from the Feature Catalog.
    */
   async listFeatures(includeInactive = false): Promise<PlanFeatureDefinition[]> {
-    const cacheKey = includeInactive ? "features:all" : "features:active";
+    const cacheKey = includeInactive
+      ? cacheKeys.subscriptions.featuresAll()
+      : cacheKeys.subscriptions.featuresActive();
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -101,7 +146,7 @@ export class SubscriptionsService {
    * Retrieves single feature definition by key.
    */
   async getFeatureByKey(key: string): Promise<PlanFeatureDefinition | null> {
-    const cacheKey = `feature:${key}`;
+    const cacheKey = cacheKeys.subscriptions.feature(key);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -132,7 +177,7 @@ export class SubscriptionsService {
   async createFeature(input: CreateFeatureDefinitionInput): Promise<PlanFeatureDefinition> {
     const existing = await this.getFeatureByKey(input.key);
     if (existing) {
-      throw new Error(`Feature with key '${input.key}' already exists`);
+      throw httpError(409, `Feature with key '${input.key}' already exists`);
     }
 
     const [created] = await db
@@ -149,6 +194,7 @@ export class SubscriptionsService {
       .returning();
 
     await this.invalidateFeatureCache(input.key);
+    await this.invalidateUsersOnPlanOrCatalog();
     return created;
   }
 
@@ -161,7 +207,7 @@ export class SubscriptionsService {
   ): Promise<PlanFeatureDefinition> {
     const existing = await this.getFeatureByKey(key);
     if (!existing) {
-      throw new Error(`Feature with key '${key}' not found`);
+      throw httpError(404, `Feature with key '${key}' not found`);
     }
 
     const [updated] = await db
@@ -178,6 +224,9 @@ export class SubscriptionsService {
       .returning();
 
     await this.invalidateFeatureCache(key);
+    if (input.isActive !== undefined || input.defaultValue !== undefined) {
+      await this.invalidateUsersOnPlanOrCatalog();
+    }
     return updated;
   }
 
@@ -187,7 +236,7 @@ export class SubscriptionsService {
   async deleteFeature(key: string): Promise<{ success: boolean; message: string }> {
     const existing = await this.getFeatureByKey(key);
     if (!existing) {
-      throw new Error(`Feature with key '${key}' not found`);
+      throw httpError(404, `Feature with key '${key}' not found`);
     }
 
     await db
@@ -196,6 +245,7 @@ export class SubscriptionsService {
       .where(eq(planFeatureDefinitions.key, key));
 
     await this.invalidateFeatureCache(key);
+    await this.invalidateUsersOnPlanOrCatalog();
     return { success: true, message: `Feature '${key}' deactivated successfully` };
   }
 
@@ -207,7 +257,9 @@ export class SubscriptionsService {
    * Lists all subscription plans.
    */
   async listPlans(includeInactive = false): Promise<SubscriptionPlan[]> {
-    const cacheKey = includeInactive ? "plans:all" : "plans:active";
+    const cacheKey = includeInactive
+      ? cacheKeys.subscriptions.plansAll()
+      : cacheKeys.subscriptions.plansActive();
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -235,7 +287,7 @@ export class SubscriptionsService {
    * Retrieves single subscription plan by ID.
    */
   async getPlanById(planId: string): Promise<SubscriptionPlan | null> {
-    const cacheKey = `plan:${planId}`;
+    const cacheKey = cacheKeys.subscriptions.plan(planId);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -266,7 +318,7 @@ export class SubscriptionsService {
   async createPlan(input: CreatePlanInput): Promise<SubscriptionPlan> {
     const existing = await this.getPlanById(input.id);
     if (existing) {
-      throw new Error(`Subscription plan with ID '${input.id}' already exists`);
+      throw httpError(409, `Subscription plan with ID '${input.id}' already exists`);
     }
 
     const [created] = await db
@@ -288,21 +340,26 @@ export class SubscriptionsService {
 
   /**
    * Updates an existing subscription plan (Admin).
-   * Automatically invalidates Redis cache, propagating updates instantly to all users on this plan.
+   * Automatically invalidates plan & subscriber caches so changes take effect immediately.
    */
   async updatePlan(planId: string, input: UpdatePlanInput): Promise<SubscriptionPlan> {
     const existing = await this.getPlanById(planId);
     if (!existing) {
-      throw new Error(`Subscription plan with ID '${planId}' not found`);
+      throw httpError(404, `Subscription plan with ID '${planId}' not found`);
     }
 
-    // Merge existing features with new features if provided
-    let updatedFeatures = existing.features as Record<string, boolean | number>;
+    // Patch existing features; explicit null deletes the feature override from this plan
+    let updatedFeatures = {
+      ...((existing.features || {}) as Record<string, boolean | number>),
+    };
     if (input.features) {
-      updatedFeatures = {
-        ...updatedFeatures,
-        ...input.features,
-      };
+      for (const [featKey, featVal] of Object.entries(input.features)) {
+        if (featVal === null) {
+          delete updatedFeatures[featKey];
+        } else {
+          updatedFeatures[featKey] = featVal;
+        }
+      }
     }
 
     const [updated] = await db
@@ -319,6 +376,7 @@ export class SubscriptionsService {
       .returning();
 
     await this.invalidatePlanCache(planId);
+    await this.invalidateUsersOnPlanOrCatalog(planId);
     return updated;
   }
 
@@ -370,7 +428,13 @@ export class SubscriptionsService {
     };
 
     try {
-      await redis.set(cacheKey, JSON.stringify(result), "EX", this.USER_SUB_CACHE_TTL_SEC);
+      const ttlSec =
+        result.planId !== "free" &&
+        result.currentPeriodEnd &&
+        result.currentPeriodEnd.getTime() > Date.now()
+          ? computeEntitlementCacheTtlSec(result.currentPeriodEnd, this.USER_SUB_CACHE_TTL_SEC)
+          : this.USER_SUB_CACHE_TTL_SEC;
+      await redis.set(cacheKey, JSON.stringify(result), "EX", ttlSec);
     } catch (err) {
       console.warn("Redis set user sub error:", err);
     }
@@ -380,9 +444,9 @@ export class SubscriptionsService {
 
   /**
    * Resolves complete active entitlements for a user by merging:
-   * 1. The user's active plan features
-   * 2. The dynamic feature catalog default values (fail-safe fallback)
-   * Backed by Redis JSON + Redis Set caching for 0ms repeated checks.
+   * 1. Active Feature Catalog defaults (deactivated features are excluded)
+   * 2. Active non-expired plan overrides
+   * Backed by Redis JSON + Redis Set caching for 1-RTT repeated checks.
    */
   async getUserEntitlements(userId: string): Promise<UserEntitlementsResult> {
     const cached = await entitlementsCacheService.getUserCachedEntitlements(userId);
@@ -392,31 +456,47 @@ export class SubscriptionsService {
 
     const userSub = await this.getUserSubscription(userId);
 
-    // If subscription is canceled, past_due, or inactive, fallback to free tier
-    const isEntitled = userSub.status === "active" || userSub.status === "trialing";
+    const isNotExpired =
+      !userSub.currentPeriodEnd || userSub.currentPeriodEnd.getTime() > Date.now();
+    const isStatusActive =
+      userSub.status === "active" || userSub.status === "trialing";
+    const isEntitled = isStatusActive && isNotExpired;
+
     const effectivePlanId = isEntitled ? userSub.planId : "free";
+    const effectiveStatus =
+      !isEntitled && isStatusActive
+        ? userSub.cancelAtPeriodEnd
+          ? "canceled"
+          : "past_due"
+        : userSub.status;
 
-    const plan = await this.getPlanById(effectivePlanId);
+    const [plan, activeFeatureCatalog] = await Promise.all([
+      this.getPlanById(effectivePlanId),
+      this.listFeatures(false),
+    ]);
+
     const planFeatures = (plan?.features || {}) as Record<string, boolean | number>;
-    const featureCatalog = await this.listFeatures(false);
+    const activeFeatureKeys = new Set(activeFeatureCatalog.map((def) => def.key));
 
-    // Start with default values from the feature catalog
+    // Start with default values from active feature definitions
     const resolvedFeatures: Record<string, boolean | number> = {};
-    for (const def of featureCatalog) {
+    for (const def of activeFeatureCatalog) {
       resolvedFeatures[def.key] = def.defaultValue as boolean | number;
     }
 
-    // Override with plan-specific assigned values
+    // Apply plan-specific overrides only for active catalog features
     for (const [key, value] of Object.entries(planFeatures)) {
-      resolvedFeatures[key] = value;
+      if (activeFeatureKeys.has(key)) {
+        resolvedFeatures[key] = value;
+      }
     }
 
     const result: UserEntitlementsResult = {
       planId: effectivePlanId,
       planName: plan?.name || "Groovy Free",
-      status: userSub.status,
-      currentPeriodEnd: userSub.currentPeriodEnd,
-      cancelAtPeriodEnd: userSub.cancelAtPeriodEnd,
+      status: effectiveStatus,
+      currentPeriodEnd: isEntitled ? userSub.currentPeriodEnd : null,
+      cancelAtPeriodEnd: isEntitled ? userSub.cancelAtPeriodEnd : false,
       features: resolvedFeatures,
     };
 
@@ -433,9 +513,9 @@ export class SubscriptionsService {
       return entitlements.features[featureKey];
     }
 
-    // Defensive fallback: check catalog definition default
+    // Defensive fallback: check active catalog definition default
     const featureDef = await this.getFeatureByKey(featureKey);
-    if (featureDef) {
+    if (featureDef && featureDef.isActive) {
       return featureDef.defaultValue as boolean | number;
     }
 
@@ -445,15 +525,15 @@ export class SubscriptionsService {
 
   /**
    * Checks whether a user has a specific entitlement.
-   * - Ultra-fast O(1) Redis Set (SISMEMBER) check for boolean features (~0.2ms)
-   * - Cached JSON evaluation for numeric thresholds
+   * - 1-RTT Redis Set (LUA EXISTS + SISMEMBER) check when no threshold is supplied
+   * - Cached JSON evaluation when a numeric threshold is supplied
    */
   async hasEntitlement(
     userId: string,
     featureKey: string,
     minNumericValue?: number
   ): Promise<boolean> {
-    // 1. Ultra-fast Redis Set path for boolean entitlements (sub-0.5ms)
+    // 1. Ultra-fast Redis Set path when checking enabled flag without numeric threshold
     if (minNumericValue === undefined) {
       const fastCheck = await entitlementsCacheService.checkBooleanEntitlementFast(
         userId,
@@ -464,7 +544,7 @@ export class SubscriptionsService {
       }
     }
 
-    // 2. Cache miss or numeric check: evaluate from cached entitlements
+    // 2. Cache miss or explicit numeric threshold check: evaluate from cached entitlements
     const value = await this.getFeatureValue(userId, featureKey);
 
     if (typeof value === "boolean") {
@@ -489,13 +569,21 @@ export class SubscriptionsService {
   ): Promise<UserEntitlementsResult> {
     const targetPlan = await this.getPlanById(targetPlanId);
     if (!targetPlan || !targetPlan.isActive) {
-      throw new Error(`Subscription plan '${targetPlanId}' is invalid or inactive`);
+      throw httpError(
+        targetPlan ? 400 : 404,
+        `Subscription plan '${targetPlanId}' is invalid or inactive`
+      );
     }
 
-    const periodEnd =
-      targetPlan.interval === "lifetime"
-        ? null
-        : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000); // 30 days default
+    let periodEnd: Date | null = null;
+    if (targetPlan.interval !== "lifetime" && targetPlanId !== "free") {
+      if (targetPlan.interval === "year") {
+        periodEnd = new Date();
+        periodEnd.setUTCFullYear(periodEnd.getUTCFullYear() + 1);
+      } else {
+        periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      }
+    }
 
     await db.transaction(async (tx) => {
       // 1. Upsert user subscription
@@ -557,7 +645,7 @@ export class SubscriptionsService {
       .returning();
 
     if (!updated) {
-      throw new Error("No active subscription found to cancel");
+      throw httpError(404, "No active subscription found to cancel");
     }
 
     await this.invalidateUserSubscriptionCache(userId);

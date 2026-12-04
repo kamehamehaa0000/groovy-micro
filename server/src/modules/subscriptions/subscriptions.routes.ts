@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
-import { SubscriptionsService } from "./subscriptions.service";
+import { subscriptionsService } from "./subscriptions.guards";
 import { requireAuth, requireRole } from "../auth/auth.guards";
 import {
   createFeatureDefinitionSchema,
@@ -9,7 +9,16 @@ import {
   upgradeSubscriptionSchema,
 } from "./subscriptions.schemas";
 
-const subscriptionsService = new SubscriptionsService();
+function sendServiceError(reply: any, err: any, fallbackMessage: string) {
+  const status = typeof err?.statusCode === "number" ? err.statusCode : 400;
+  const errorLabel =
+    status === 404 ? "Not Found" : status === 409 ? "Conflict" : "Bad Request";
+  return reply.status(status).send({
+    statusCode: status,
+    error: errorLabel,
+    message: err?.message || fallbackMessage,
+  });
+}
 
 /**
  * Public & Listener Subscriptions Routes (/api/v1/subscriptions)
@@ -76,11 +85,7 @@ export const subscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
           subscription: result,
         });
       } catch (err: any) {
-        return reply.status(400).send({
-          statusCode: 400,
-          error: "Bad Request",
-          message: err.message || "Failed to upgrade subscription",
-        });
+        return sendServiceError(reply, err, "Failed to upgrade subscription");
       }
     }
   );
@@ -102,11 +107,7 @@ export const subscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
           subscription: result,
         });
       } catch (err: any) {
-        return reply.status(400).send({
-          statusCode: 400,
-          error: "Bad Request",
-          message: err.message || "Failed to cancel subscription",
-        });
+        return sendServiceError(reply, err, "Failed to cancel subscription");
       }
     }
   );
@@ -152,11 +153,7 @@ export const adminSubscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
       const plan = await subscriptionsService.createPlan(parseResult.data);
       return reply.status(201).send({ plan });
     } catch (err: any) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: err.message || "Failed to create plan",
-      });
+      return sendServiceError(reply, err, "Failed to create plan");
     }
   });
 
@@ -180,11 +177,7 @@ export const adminSubscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
       const plan = await subscriptionsService.updatePlan(id, parseResult.data);
       return reply.status(200).send({ plan });
     } catch (err: any) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: err.message || "Failed to update plan",
-      });
+      return sendServiceError(reply, err, "Failed to update plan");
     }
   });
 
@@ -220,11 +213,7 @@ export const adminSubscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
       const feature = await subscriptionsService.createFeature(parseResult.data);
       return reply.status(201).send({ feature });
     } catch (err: any) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: err.message || "Failed to create feature definition",
-      });
+      return sendServiceError(reply, err, "Failed to create feature definition");
     }
   });
 
@@ -251,11 +240,7 @@ export const adminSubscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
       );
       return reply.status(200).send({ feature });
     } catch (err: any) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: err.message || "Failed to update feature definition",
-      });
+      return sendServiceError(reply, err, "Failed to update feature definition");
     }
   });
 
@@ -269,11 +254,7 @@ export const adminSubscriptionsRoutes: FastifyPluginAsync = async (fastify) => {
       const result = await subscriptionsService.deleteFeature(key);
       return reply.status(200).send(result);
     } catch (err: any) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: err.message || "Failed to delete feature definition",
-      });
+      return sendServiceError(reply, err, "Failed to delete feature definition");
     }
   });
 };

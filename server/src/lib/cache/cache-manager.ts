@@ -1,8 +1,18 @@
+import { randomUUID } from "crypto";
 import { redis } from "../../db/redis";
 import { cacheKeys } from "./keys";
 
 const NOT_FOUND_SENTINEL = "__GROOVY_NOT_FOUND__";
 const DEFAULT_TTL_SECONDS = 600; // 10 minutes
+const USER_REC_VERSION_TTL_SEC = 7 * 24 * 60 * 60;
+const STAMPEDE_BACKOFF_MS = [50, 75, 100, 150, 200, 250, 300, 375];
+
+const RELEASE_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
 
 export class CacheManager {
   /**
@@ -50,37 +60,38 @@ export class CacheManager {
     fetcher: () => Promise<T | null>,
     ttlSeconds = DEFAULT_TTL_SECONDS
   ): Promise<T | null> {
-    // 1. Check existing cache
-    const existing = await this.get<T>(key);
-    if (existing !== null) {
-      return existing;
-    }
-
-    // 2. Check if cached as not found
+    // 1. Check existing cache (or negative sentinel)
     try {
       const raw = await redis.get(key);
-      if (raw === NOT_FOUND_SENTINEL) {
-        return null;
-      }
-    } catch {}
+      if (raw === NOT_FOUND_SENTINEL) return null;
+      if (raw !== null) return JSON.parse(raw) as T;
+    } catch (err) {
+      console.warn(`[CacheManager] Failed to get key "${key}":`, err);
+    }
 
-    // 3. Single-Flight Mutex Lock
+    // 2. Single-Flight Mutex Lock with unique ownership token
     const lockKey = `lock:${key}`;
+    const lockToken = randomUUID();
     let lockAcquired = false;
 
     try {
-      const lockRes = await redis.set(lockKey, "1", "EX", 5, "NX");
+      const lockRes = await redis.set(lockKey, lockToken, "EX", 10, "NX");
       lockAcquired = lockRes === "OK";
     } catch {
-      // If redis lock fails, continue and execute fetcher directly
+      // If Redis lock fails, continue and execute fetcher directly
     }
 
     if (!lockAcquired) {
-      // Another worker is already fetching; pause 60ms and retry reading
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      const secondCheck = await this.get<T>(key);
-      if (secondCheck !== null) {
-        return secondCheck;
+      // Poll Redis with backoff until the lock holder finishes populating the cache
+      for (const waitMs of STAMPEDE_BACKOFF_MS) {
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        try {
+          const raw = await redis.get(key);
+          if (raw === NOT_FOUND_SENTINEL) return null;
+          if (raw !== null) return JSON.parse(raw) as T;
+        } catch {
+          break;
+        }
       }
     }
 
@@ -97,7 +108,7 @@ export class CacheManager {
       return fresh;
     } finally {
       if (lockAcquired) {
-        await redis.del(lockKey).catch(() => {});
+        await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken).catch(() => {});
       }
     }
   }
@@ -254,55 +265,65 @@ export class CacheManager {
   }
 
   /**
-   * Invalidates visitor recommendations and unauthenticated home discovery shelves.
+   * Returns current global discovery feed cache version (O(1) key versioning).
+   */
+  async getGlobalFeedVersion(): Promise<string> {
+    try {
+      const v = await redis.get(cacheKeys.recommendations.globalVersion());
+      return v ?? "0";
+    } catch {
+      return "0";
+    }
+  }
+
+  /**
+   * Returns composite recommendation version tag ("<globalVer>" or "<globalVer>_<userVer>").
+   */
+  async getRecVersionTag(userId?: string | null): Promise<string> {
+    try {
+      if (!userId) {
+        return await this.getGlobalFeedVersion();
+      }
+      const [globalVer, userVer] = await redis.mget(
+        cacheKeys.recommendations.globalVersion(),
+        cacheKeys.recommendations.userVersion(userId)
+      );
+      return `${globalVer ?? "0"}_${userVer ?? "0"}`;
+    } catch {
+      return userId ? "0_0" : "0";
+    }
+  }
+
+  /**
+   * Invalidates visitor recommendations and unauthenticated discovery shelves in O(1).
    */
   async invalidateVisitorRecommendations(): Promise<void> {
-    await this.invalidate(
-      cacheKeys.recommendations.homeFeed(null),
-      cacheKeys.recommendations.newReleases(null),
-      cacheKeys.recommendations.globalHits(null),
-      cacheKeys.recommendations.similarArtists(null),
-      cacheKeys.recommendations.moreLikeArtist(null),
-      cacheKeys.recommendations.moreLikeSong(null),
-      cacheKeys.recommendations.radioMixes(null)
-    );
+    await this.invalidateGlobalDiscoveryFeeds();
   }
 
   /**
-   * Invalidates personalized recommendation and home feed shelves for a specific user.
+   * Invalidates personalized recommendation and home feed shelves for a specific user in O(1).
    */
   async invalidateRecommendationsForUser(userId: string): Promise<void> {
-    const modes = ["global", "mixed"];
-    const keys: string[] = [];
-    for (const mode of modes) {
-      keys.push(
-        cacheKeys.recommendations.homeFeed(userId, mode),
-        cacheKeys.recommendations.newReleases(userId, mode),
-        cacheKeys.recommendations.radar(userId, mode),
-        cacheKeys.recommendations.globalHits(userId, mode),
-        cacheKeys.recommendations.forYou(userId, mode),
-        cacheKeys.recommendations.heavyRotation(userId, mode),
-        cacheKeys.recommendations.radioMixes(userId, mode)
-      );
+    try {
+      const key = cacheKeys.recommendations.userVersion(userId);
+      await redis.incr(key);
+      await redis.expire(key, USER_REC_VERSION_TTL_SEC);
+    } catch (err) {
+      console.warn(`[CacheManager] Failed to bump user rec version for ${userId}:`, err);
     }
-    keys.push(
-      cacheKeys.recommendations.tasteProfile(userId),
-      cacheKeys.recommendations.playlistAssisted(userId),
-      cacheKeys.recommendations.userPlaylists(userId)
-    );
-    await this.invalidate(...keys);
   }
 
   /**
-   * Invalidates global discovery & feed caches across the platform
-   * (e.g. after an album is published, unpublished, deleted, or restored).
+   * Invalidates global discovery & feed caches across the platform in O(1) without SCAN loops
+   * (covering home, new_rel, radar, hits, for_you, heavy_rot, mixes, similar artists, etc.).
    */
   async invalidateGlobalDiscoveryFeeds(): Promise<void> {
-    await this.invalidateVisitorRecommendations();
-    await this.invalidatePattern("groovy:rec:home:*");
-    await this.invalidatePattern("groovy:rec:new_rel:*");
-    await this.invalidatePattern("groovy:rec:radar:*");
-    await this.invalidatePattern("groovy:rec:hits:*");
+    try {
+      await redis.incr(cacheKeys.recommendations.globalVersion());
+    } catch (err) {
+      console.warn("[CacheManager] Failed to bump global discovery feed version:", err);
+    }
   }
 }
 

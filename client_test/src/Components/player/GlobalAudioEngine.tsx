@@ -232,8 +232,10 @@ export function GlobalAudioEngine() {
         try {
           const res = await playerApi.getStreamUrl(currentTrack.id, wantsLossless);
           if (res) {
-            fallbackAudioUrl = res.audioUrl || fallbackAudioUrl;
-            hlsUrl = res.hlsManifestUrl || hlsUrl;
+            hlsUrl = res.hlsManifestUrl ?? (res.audioUrl ? null : hlsUrl);
+            fallbackAudioUrl = res.hlsManifestUrl
+              ? (res.audioUrl || "")
+              : (res.audioUrl || fallbackAudioUrl);
             quality = res.quality || "standard";
           }
         } catch (err: any) {

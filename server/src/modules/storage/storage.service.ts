@@ -14,7 +14,7 @@ import { db } from '../../db'
 import { songs, albums, artistProfiles, outboxEvents, songCredits } from '../../db/schema'
 import { slugify } from '../artists/artists.service'
 import { enqueueTranscodeJob } from '../../lib/queue/transcode.queue'
-import { SubscriptionsService } from '../subscriptions/subscriptions.service'
+import { subscriptionsService } from '../subscriptions/subscriptions.guards'
 import { cacheManager, cacheKeys, playlistsCacheService } from '../../lib/cache'
 import type {
   BulkImportReleaseInput,
@@ -22,8 +22,6 @@ import type {
   PersonalArtistsQuery,
   PersonalTracksQuery,
 } from './storage.schemas'
-
-const subscriptionsService = new SubscriptionsService()
 
 export interface LockerQuota {
   planId: string

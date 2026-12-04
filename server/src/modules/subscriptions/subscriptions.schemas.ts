@@ -111,7 +111,7 @@ export const updatePlanSchema = z.object({
     .optional(),
   interval: planIntervalEnumSchema.optional(),
   features: z
-    .record(z.string(), z.union([z.boolean(), z.number()]))
+    .record(z.string(), z.union([z.boolean(), z.number(), z.null()]))
     .optional(),
   isActive: z.boolean().optional(),
 });

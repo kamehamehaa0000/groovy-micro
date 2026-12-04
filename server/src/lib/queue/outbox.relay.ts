@@ -1,4 +1,4 @@
-import { isNull, sql, and, lt, eq } from "drizzle-orm";
+import { and, asc, eq, isNull, lt, notInArray, sql } from "drizzle-orm";
 import { db } from "../../db";
 import { outboxEvents, artistFollowers, albums, artistProfiles } from "../../db/schema";
 import { enqueueTranscodeJob, type TranscodeJobData } from "./transcode.queue";
@@ -6,111 +6,149 @@ import { NotificationService } from "../../modules/notifications/notification.se
 
 const notificationService = new NotificationService();
 
+export const MAX_OUTBOX_RETRIES = 5;
+const MAX_SWEEP_BATCH = 50;
+
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let isProcessing = false;
 
+async function dispatchOutboxEvent(event: {
+  id: string;
+  eventType: string;
+  payload: unknown;
+}): Promise<void> {
+  if (event.eventType === "SONG_UPLOADED") {
+    const payload = event.payload as TranscodeJobData;
+    if (payload && payload.songId && payload.rawAudioKey) {
+      await enqueueTranscodeJob(payload);
+    }
+  } else if (event.eventType === "album.released") {
+    const payload = event.payload as any;
+    if (payload && payload.albumId && payload.artistId) {
+      const [[artist], [album]] = await Promise.all([
+        db
+          .select({ stageName: artistProfiles.stageName, avatarUrl: artistProfiles.avatarUrl })
+          .from(artistProfiles)
+          .where(eq(artistProfiles.id, payload.artistId))
+          .limit(1),
+        db
+          .select({ title: albums.title, slug: albums.slug, coverImageUrl: albums.coverImageUrl })
+          .from(albums)
+          .where(eq(albums.id, payload.albumId))
+          .limit(1),
+      ]);
+
+      const followers = await db
+        .select({ userId: artistFollowers.userId })
+        .from(artistFollowers)
+        .where(eq(artistFollowers.artistId, payload.artistId));
+
+      if (followers.length > 0) {
+        const notificationsToCreate = followers.map((f) => ({
+          recipientId: f.userId,
+          actorId: null,
+          type: "ARTIST_RELEASE" as const,
+          entityType: "album",
+          entityId: payload.albumId,
+          title: "New Release Drop",
+          body: `${artist?.stageName || "An artist you follow"} released "${album?.title || "a new project"}"`,
+          metadata: {
+            albumId: payload.albumId,
+            slug: payload.slug || album?.slug,
+            coverImageUrl: album?.coverImageUrl,
+            artistName: artist?.stageName,
+          },
+        }));
+
+        for (let i = 0; i < notificationsToCreate.length; i += 500) {
+          await notificationService.bulkCreateNotifications(
+            notificationsToCreate.slice(i, i + 500)
+          );
+        }
+      }
+    }
+  }
+}
+
 /**
  * Polls the outbox_events table for any unpublished events older than 5 seconds
- * (acting as the safety net if the fast-path dispatch failed or crashed).
+ * using row-level `FOR UPDATE SKIP LOCKED` claims and capping retries at MAX_OUTBOX_RETRIES.
  */
-export async function sweepOutboxEvents(): Promise<number> {
+export async function sweepOutboxEvents(options?: {
+  minAgeMs?: number;
+}): Promise<number> {
   if (isProcessing) return 0;
   isProcessing = true;
 
   try {
-    const fiveSecondsAgo = new Date(Date.now() - 5000);
-
-    // Fetch up to 50 pending events
-    const pendingEvents = await db
-      .select()
-      .from(outboxEvents)
-      .where(
-        and(
-          isNull(outboxEvents.publishedAt),
-          lt(outboxEvents.createdAt, fiveSecondsAgo)
-        )
-      )
-      .limit(50);
-
+    const minAgeMs = options?.minAgeMs ?? 5000;
+    const cutoff = new Date(Date.now() - minAgeMs);
+    const seenIds: string[] = [];
     let processedCount = 0;
 
-    for (const event of pendingEvents) {
-      try {
-        if (event.eventType === "SONG_UPLOADED") {
-          const payload = event.payload as TranscodeJobData;
-          if (payload && payload.songId && payload.rawAudioKey) {
-            await enqueueTranscodeJob(payload);
-          }
-        } else if (event.eventType === "album.released") {
-          const payload = event.payload as any;
-          if (payload && payload.albumId && payload.artistId) {
-            // 1. Fetch artist and album info
-            const [[artist], [album]] = await Promise.all([
-              db
-                .select({ stageName: artistProfiles.stageName, avatarUrl: artistProfiles.avatarUrl })
-                .from(artistProfiles)
-                .where(eq(artistProfiles.id, payload.artistId))
-                .limit(1),
-              db
-                .select({ title: albums.title, slug: albums.slug, coverImageUrl: albums.coverImageUrl })
-                .from(albums)
-                .where(eq(albums.id, payload.albumId))
-                .limit(1),
-            ]);
-
-            // 2. Fetch all followers of the artist
-            const followers = await db
-              .select({ userId: artistFollowers.userId })
-              .from(artistFollowers)
-              .where(eq(artistFollowers.artistId, payload.artistId));
-
-            if (followers.length > 0) {
-              const notificationsToCreate = followers.map((f) => ({
-                recipientId: f.userId,
-                actorId: null,
-                type: "ARTIST_RELEASE" as const,
-                entityType: "album",
-                entityId: payload.albumId,
-                title: "New Release Drop",
-                body: `${artist?.stageName || "An artist you follow"} released "${album?.title || "a new project"}"`,
-                metadata: {
-                  albumId: payload.albumId,
-                  slug: payload.slug || album?.slug,
-                  coverImageUrl: album?.coverImageUrl,
-                  artistName: artist?.stageName,
-                },
-              }));
-
-              // Fan-out in chunks of 500
-              for (let i = 0; i < notificationsToCreate.length; i += 500) {
-                await notificationService.bulkCreateNotifications(
-                  notificationsToCreate.slice(i, i + 500)
-                );
-              }
-            }
-          }
+    for (let i = 0; i < MAX_SWEEP_BATCH; i++) {
+      const outcome = await db.transaction(async (tx) => {
+        const conditions = [
+          isNull(outboxEvents.publishedAt),
+          lt(outboxEvents.createdAt, cutoff),
+          lt(outboxEvents.retryCount, MAX_OUTBOX_RETRIES),
+        ];
+        if (seenIds.length > 0) {
+          conditions.push(notInArray(outboxEvents.id, seenIds));
         }
 
-        // Mark published
-        await db
-          .update(outboxEvents)
-          .set({
-            publishedAt: new Date(),
-            errorMessage: null,
+        const [row] = await tx
+          .select({
+            id: outboxEvents.id,
+            eventType: outboxEvents.eventType,
+            payload: outboxEvents.payload,
           })
-          .where(sql`${outboxEvents.id} = ${event.id}`);
+          .from(outboxEvents)
+          .where(and(...conditions))
+          .orderBy(asc(outboxEvents.createdAt))
+          .limit(1)
+          .for("update", { skipLocked: true });
 
-        processedCount++;
-      } catch (err) {
-        // Record retry and error
-        await db
-          .update(outboxEvents)
-          .set({
-            retryCount: sql`${outboxEvents.retryCount} + 1`,
-            errorMessage: (err as Error).message,
-          })
-          .where(sql`${outboxEvents.id} = ${event.id}`);
-      }
+        if (!row) {
+          return { found: false as const, published: false };
+        }
+
+        seenIds.push(row.id);
+
+        try {
+          await tx.execute(sql`SAVEPOINT sp_outbox_dispatch`);
+          await dispatchOutboxEvent({
+            id: row.id,
+            eventType: row.eventType,
+            payload: row.payload,
+          });
+          await tx.execute(sql`RELEASE SAVEPOINT sp_outbox_dispatch`);
+
+          await tx
+            .update(outboxEvents)
+            .set({
+              publishedAt: new Date(),
+              errorMessage: null,
+            })
+            .where(eq(outboxEvents.id, row.id));
+
+          return { found: true as const, published: true };
+        } catch (err) {
+          await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_outbox_dispatch`).catch(() => {});
+          await tx
+            .update(outboxEvents)
+            .set({
+              retryCount: sql`${outboxEvents.retryCount} + 1`,
+              errorMessage: (err as Error).message,
+            })
+            .where(eq(outboxEvents.id, row.id));
+
+          return { found: true as const, published: false };
+        }
+      });
+
+      if (!outcome.found) break;
+      if (outcome.published) processedCount++;
     }
 
     return processedCount;

@@ -2,7 +2,7 @@ import { app, redis, bootstrap } from "../../index";
 import { client as pgClient, db } from "../../db";
 import { users, albums, songs, artistProfiles, outboxEvents, subscriptionPlans, userSubscriptions, songCredits, listeningHistory } from "../../db/schema";
 import { eq, and } from "drizzle-orm";
-import { entitlementsCacheService } from "../../lib/cache";
+import { entitlementsCacheService, cacheKeys } from "../../lib/cache";
 
 async function runTests() {
   console.log("🧪 Starting Personal Cloud Locker & Bulk Importer Tests...\n");
@@ -182,6 +182,7 @@ async function runTests() {
       .update(userSubscriptions)
       .set({ planId: "test_low_quota_plan" })
       .where(eq(userSubscriptions.userId, userAId));
+    await redis.del(cacheKeys.subscriptions.plan("test_low_quota_plan"));
     await entitlementsCacheService.invalidateUserEntitlements(userAId);
 
     const overFiles = Array.from({ length: 3 }, (_, i) => ({
@@ -920,11 +921,12 @@ async function runTests() {
       .update(subscriptionPlans)
       .set({ features: { personal_collection_quota: 1 } })
       .where(eq(subscriptionPlans.id, "test_low_quota_plan"));
-    await redis.del("plan:test_low_quota_plan");
+    await redis.del(cacheKeys.subscriptions.plan("test_low_quota_plan"));
     await db
       .update(userSubscriptions)
       .set({ planId: "test_low_quota_plan" })
       .where(eq(userSubscriptions.userId, userAId));
+    await redis.del(cacheKeys.subscriptions.plan("test_low_quota_plan"));
     await entitlementsCacheService.invalidateUserEntitlements(userAId);
 
     const overRestoreRes = await app.inject({
@@ -942,7 +944,7 @@ async function runTests() {
       .update(userSubscriptions)
       .set({ planId: "free" })
       .where(eq(userSubscriptions.userId, userAId));
-    await redis.del("plan:free");
+    await redis.del(cacheKeys.subscriptions.plan("free"));
     await entitlementsCacheService.invalidateUserEntitlements(userAId);
 
     // 11f. Restore User A's single track -> automatically restores parent album too
@@ -1282,11 +1284,12 @@ async function runTests() {
       .update(subscriptionPlans)
       .set({ features: { personal_collection_quota: 2 } })
       .where(eq(subscriptionPlans.id, "test_low_quota_plan"));
-    await redis.del("plan:test_low_quota_plan");
+    await redis.del(cacheKeys.subscriptions.plan("test_low_quota_plan"));
     await db
       .update(userSubscriptions)
       .set({ planId: "test_low_quota_plan" })
       .where(eq(userSubscriptions.userId, userAId));
+    await redis.del(cacheKeys.subscriptions.plan("test_low_quota_plan"));
     await entitlementsCacheService.invalidateUserEntitlements(userAId);
 
     const [raceRes1, raceRes2] = await Promise.all([
