@@ -25,6 +25,10 @@ import {
   users,
 } from "../../db/schema";
 import { cacheKeys, cacheManager } from "../../lib/cache";
+import {
+  isPublicLiveAlbumCondition,
+  isPublicLiveSongCondition,
+} from "../../lib/visibility";
 import type {
   TasteProfile,
   ScoredRecommendationTrack,
@@ -113,13 +117,87 @@ export class RecommendationsService {
     return eq(table.scope, "GLOBAL");
   }
 
+  /**
+   * Visibility-safe song filter (requires `leftJoin(albums, eq(songs.albumId, albums.id))`).
+   * Excludes soft-deleted, DRAFT, future SCHEDULED, PRIVATE, and UNLISTED tracks;
+   * only surfaces owned PERSONAL tracks when `ctx.includePersonal` is enabled.
+   */
+  private getSongVisibilityCondition(ctx: RecommendationContext) {
+    if (ctx.includePersonal && ctx.userId) {
+      return or(
+        isPublicLiveSongCondition(),
+        and(
+          isNull(songs.deletedAt),
+          eq(songs.scope, "PERSONAL"),
+          eq(songs.uploaderUserId, ctx.userId)
+        )
+      )!;
+    }
+    return isPublicLiveSongCondition();
+  }
+
+  /**
+   * Visibility-safe album filter for recommendation shelves.
+   */
+  private getAlbumVisibilityCondition(ctx: RecommendationContext) {
+    if (ctx.includePersonal && ctx.userId) {
+      return or(
+        isPublicLiveAlbumCondition(),
+        and(
+          isNull(albums.deletedAt),
+          eq(albums.scope, "PERSONAL"),
+          eq(albums.uploaderUserId, ctx.userId)
+        )
+      )!;
+    }
+    return isPublicLiveAlbumCondition();
+  }
+
+  /**
+   * Shared track select projection safe for both flat queries and GROUP BY queries.
+   */
+  private get baseTrackSelectFields() {
+    return {
+      id: songs.id,
+      title: songs.title,
+      slug: songs.slug,
+      artistId: songs.artistId,
+      artistStageName: artistProfiles.stageName,
+      artistSlug: artistProfiles.slug,
+      artistVerified: artistProfiles.verified,
+      albumId: songs.albumId,
+      albumTitle: albums.title,
+      albumSlug: albums.slug,
+      albumType: albums.albumType,
+      coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
+      durationSeconds: songs.durationSeconds,
+      audioUrl: songs.audioUrl,
+      hlsManifestUrl: songs.hlsManifestUrl,
+      primaryGenre: songs.primaryGenre,
+      subGenre: songs.subGenre,
+      moods: songs.moods,
+      bpm: songs.bpm,
+      energy: songs.energy,
+      playsCount: songs.playsCount,
+      likesCount: songs.likesCount,
+    };
+  }
+
   // =========================================================================
   // 1. USER TASTE PROFILE EXTRACTOR (Affinity Vector)
   // Integrates Playlists (+5.0), Likes (+3.0), and Completed Plays (+1.5)
   // =========================================================================
-  async getUserTasteProfile(userId: string): Promise<TasteProfile> {
+  async getUserTasteProfile(
+    userId: string,
+    existingCtx?: RecommendationContext
+  ): Promise<TasteProfile> {
+    const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(userId);
-    const cacheKey = cacheKeys.recommendations.tasteProfile(userId, ver);
+    const cacheKey = cacheKeys.recommendations.tasteProfile(
+      userId,
+      ver,
+      ctx.mode.toLowerCase()
+    );
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -154,16 +232,26 @@ export class RecommendationsService {
       })
       .from(playlistSongs)
       .innerJoin(songs, eq(playlistSongs.songId, songs.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
       .innerJoin(playlists, eq(playlistSongs.playlistId, playlists.id))
       .where(
-        or(
-          eq(playlists.ownerId, userId),
-          inArray(
-            playlists.id,
-            db
-              .select({ playlistId: userLibraryPlaylists.playlistId })
-              .from(userLibraryPlaylists)
-              .where(eq(userLibraryPlaylists.userId, userId))
+        and(
+          this.getSongVisibilityCondition(ctx),
+          or(
+            eq(playlists.ownerId, userId),
+            and(
+              inArray(
+                playlists.id,
+                db
+                  .select({ playlistId: userLibraryPlaylists.playlistId })
+                  .from(userLibraryPlaylists)
+                  .where(eq(userLibraryPlaylists.userId, userId))
+              ),
+              or(
+                ne(playlists.visibility, "PRIVATE"),
+                sql`EXISTS (SELECT 1 FROM playlist_collaborators pc WHERE pc.playlist_id = ${playlists.id} AND pc.user_id = ${userId})`
+              )
+            )
           )
         )
       )
@@ -204,7 +292,8 @@ export class RecommendationsService {
       })
       .from(songLikes)
       .innerJoin(songs, eq(songLikes.songId, songs.id))
-      .where(eq(songLikes.userId, userId))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
+      .where(and(eq(songLikes.userId, userId), this.getSongVisibilityCondition(ctx)))
       .limit(100);
 
     for (const track of likedTracks) {
@@ -243,10 +332,12 @@ export class RecommendationsService {
       })
       .from(listeningHistory)
       .innerJoin(songs, eq(listeningHistory.songId, songs.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
           eq(listeningHistory.userId, userId),
-          gte(listeningHistory.playedAt, sql`NOW() - INTERVAL '60 days'`)
+          gte(listeningHistory.playedAt, sql`NOW() - INTERVAL '60 days'`),
+          this.getSongVisibilityCondition(ctx)
         )
       )
       .limit(150);
@@ -341,7 +432,12 @@ export class RecommendationsService {
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
-    const cacheKey = cacheKeys.recommendations.heavyRotation(userId, ctx.mode.toLowerCase(), ver);
+    const cacheKey = cacheKeys.recommendations.heavyRotation(
+      userId,
+      ctx.mode.toLowerCase(),
+      ver,
+      limit
+    );
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -351,28 +447,7 @@ export class RecommendationsService {
 
     const rotationRows = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         userPlays: sql<number>`count(${listeningHistory.id})::int`,
       })
       .from(listeningHistory)
@@ -384,8 +459,7 @@ export class RecommendationsService {
           eq(listeningHistory.userId, userId),
           eq(listeningHistory.completed, true),
           gte(listeningHistory.playedAt, sql`NOW() - INTERVAL '45 days'`),
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx)
+          this.getSongVisibilityCondition(ctx)
         )
       )
       .groupBy(
@@ -419,30 +493,7 @@ export class RecommendationsService {
       const backfillLimit = limit - results.length;
 
       const likedBackfill = await db
-        .select({
-          id: songs.id,
-          title: songs.title,
-          slug: songs.slug,
-          artistId: songs.artistId,
-          artistStageName: artistProfiles.stageName,
-          artistSlug: artistProfiles.slug,
-          artistVerified: artistProfiles.verified,
-          albumId: songs.albumId,
-          albumTitle: albums.title,
-          albumSlug: albums.slug,
-          albumType: albums.albumType,
-          coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-          durationSeconds: songs.durationSeconds,
-          audioUrl: songs.audioUrl,
-          hlsManifestUrl: songs.hlsManifestUrl,
-          primaryGenre: songs.primaryGenre,
-          subGenre: songs.subGenre,
-          moods: songs.moods,
-          bpm: songs.bpm,
-          energy: songs.energy,
-          playsCount: songs.playsCount,
-          likesCount: songs.likesCount,
-        })
+        .select(this.baseTrackSelectFields)
         .from(songLikes)
         .innerJoin(songs, eq(songLikes.songId, songs.id))
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -450,7 +501,7 @@ export class RecommendationsService {
         .where(
           and(
             eq(songLikes.userId, userId),
-            isNull(songs.deletedAt),
+            this.getSongVisibilityCondition(ctx),
             existingIds.size > 0 ? notInArray(songs.id, Array.from(existingIds)) : sql`1=1`
           )
         )
@@ -487,7 +538,12 @@ export class RecommendationsService {
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
-    const cacheKey = cacheKeys.recommendations.playlistAssisted(userId, ver);
+    const cacheKey = cacheKeys.recommendations.playlistAssisted(
+      userId,
+      ver,
+      limit,
+      ctx.mode.toLowerCase()
+    );
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -500,28 +556,7 @@ export class RecommendationsService {
     // Part A: Unheard tracks inside playlists the user saved
     const unheardSavedPlaylistTracks = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         playlistTitle: playlists.title,
       })
       .from(playlistSongs)
@@ -538,7 +573,12 @@ export class RecommendationsService {
       .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
-          isNull(songs.deletedAt),
+          this.getSongVisibilityCondition(ctx),
+          or(
+            eq(playlists.ownerId, userId),
+            ne(playlists.visibility, "PRIVATE"),
+            sql`EXISTS (SELECT 1 FROM playlist_collaborators pc WHERE pc.playlist_id = ${playlists.id} AND pc.user_id = ${userId})`
+          ),
           notInArray(
             songs.id,
             db
@@ -598,45 +638,31 @@ export class RecommendationsService {
         // Find other songs in public playlists that contain any seed song
         const coOccurringRows = await db
           .select({
-            id: songs.id,
-            title: songs.title,
-            slug: songs.slug,
-            artistId: songs.artistId,
-            artistStageName: artistProfiles.stageName,
-            artistSlug: artistProfiles.slug,
-            artistVerified: artistProfiles.verified,
-            albumId: songs.albumId,
-            albumTitle: albums.title,
-            albumSlug: albums.slug,
-            albumType: albums.albumType,
-            coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-            durationSeconds: songs.durationSeconds,
-            audioUrl: songs.audioUrl,
-            hlsManifestUrl: songs.hlsManifestUrl,
-            primaryGenre: songs.primaryGenre,
-            subGenre: songs.subGenre,
-            moods: songs.moods,
-            bpm: songs.bpm,
-            energy: songs.energy,
-            playsCount: songs.playsCount,
-            likesCount: songs.likesCount,
+            ...this.baseTrackSelectFields,
             coOccurrenceScore: sql<number>`count(distinct ${playlistSongs.playlistId})::int`,
           })
           .from(playlistSongs)
+          .innerJoin(playlists, eq(playlistSongs.playlistId, playlists.id))
           .innerJoin(songs, eq(playlistSongs.songId, songs.id))
           .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
           .leftJoin(albums, eq(songs.albumId, albums.id))
           .where(
             and(
-              isNull(songs.deletedAt),
-              this.getScopeCondition(songs, ctx),
+              eq(playlists.visibility, "PUBLIC"),
+              this.getSongVisibilityCondition(ctx),
               notInArray(songs.id, [...Array.from(existingIds), ...seedIds]),
               inArray(
                 playlistSongs.playlistId,
                 db
                   .select({ playlistId: playlistSongs.playlistId })
                   .from(playlistSongs)
-                  .where(inArray(playlistSongs.songId, seedIds))
+                  .innerJoin(playlists, eq(playlistSongs.playlistId, playlists.id))
+                  .where(
+                    and(
+                      inArray(playlistSongs.songId, seedIds),
+                      eq(playlists.visibility, "PUBLIC")
+                    )
+                  )
               )
             )
           )
@@ -685,11 +711,17 @@ export class RecommendationsService {
   async getRecommendedForYou(
     userId: string,
     limit: number = 10,
-    existingCtx?: RecommendationContext
+    existingCtx?: RecommendationContext,
+    existingTasteProfile?: TasteProfile
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
-    const cacheKey = cacheKeys.recommendations.forYou(userId, ctx.mode.toLowerCase(), ver);
+    const cacheKey = cacheKeys.recommendations.forYou(
+      userId,
+      ctx.mode.toLowerCase(),
+      ver,
+      limit
+    );
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -697,7 +729,8 @@ export class RecommendationsService {
       }
     } catch {}
 
-    const tasteProfile = await this.getUserTasteProfile(userId);
+    const tasteProfile =
+      existingTasteProfile || (await this.getUserTasteProfile(userId, ctx));
 
     // Identify user's played songs in last 30 days to avoid duplicate discovery
     const playedRows = await db
@@ -729,34 +762,9 @@ export class RecommendationsService {
 
     const skippedArtistIds = new Set(skippedArtists.map((a) => a.artistId));
 
-    // Fetch candidate catalog songs
-    const topGenreList = tasteProfile.topGenres.map((g) => g.genre);
-    const topMoodList = tasteProfile.topMoods.map((m) => m.mood);
-
     const candidateRows = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
         isInstrumental: songs.isInstrumental,
       })
@@ -765,8 +773,7 @@ export class RecommendationsService {
       .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx),
+          this.getSongVisibilityCondition(ctx),
           eq(songs.processingStatus, "READY"),
           playedIds.size > 0 ? notInArray(songs.id, Array.from(playedIds)) : sql`1=1`,
           skippedArtistIds.size > 0
@@ -774,6 +781,7 @@ export class RecommendationsService {
             : sql`1=1`
         )
       )
+      .orderBy(desc(songs.playsCount), desc(songs.likesCount))
       .limit(60);
 
     // Scoring Algorithm:
@@ -857,28 +865,7 @@ export class RecommendationsService {
 
       const topCuts = await db
         .select({
-          id: songs.id,
-          title: songs.title,
-          slug: songs.slug,
-          artistId: songs.artistId,
-          artistStageName: artistProfiles.stageName,
-          artistSlug: artistProfiles.slug,
-          artistVerified: artistProfiles.verified,
-          albumId: songs.albumId,
-          albumTitle: albums.title,
-          albumSlug: albums.slug,
-          albumType: albums.albumType,
-          coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-          durationSeconds: songs.durationSeconds,
-          audioUrl: songs.audioUrl,
-          hlsManifestUrl: songs.hlsManifestUrl,
-          primaryGenre: songs.primaryGenre,
-          subGenre: songs.subGenre,
-          moods: songs.moods,
-          bpm: songs.bpm,
-          energy: songs.energy,
-          playsCount: songs.playsCount,
-          likesCount: songs.likesCount,
+          ...this.baseTrackSelectFields,
           language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
           isInstrumental: songs.isInstrumental,
         })
@@ -887,8 +874,7 @@ export class RecommendationsService {
         .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
-            isNull(songs.deletedAt),
-            this.getScopeCondition(songs, ctx),
+            this.getSongVisibilityCondition(ctx),
             eq(songs.processingStatus, "READY"),
             existingIds.size > 0 ? notInArray(songs.id, Array.from(existingIds)) : sql`1=1`
           )
@@ -931,7 +917,12 @@ export class RecommendationsService {
     if (!userId) return [];
     const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
-    const cacheKey = cacheKeys.recommendations.radar(userId, ctx.mode.toLowerCase(), ver);
+    const cacheKey = cacheKeys.recommendations.radar(
+      userId,
+      ctx.mode.toLowerCase(),
+      ver,
+      limit
+    );
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
@@ -950,25 +941,6 @@ export class RecommendationsService {
     if (followedIds.length === 0) {
       return [];
     }
-
-    const scopeFilter =
-      ctx.mode === "MIXED"
-        ? or(
-            and(
-              eq(albums.scope, "GLOBAL"),
-              eq(albums.status, "PUBLISHED"),
-              eq(albums.visibility, "PUBLIC")
-            ),
-            and(
-              eq(albums.scope, "PERSONAL"),
-              eq(albums.uploaderUserId, userId)
-            )
-          )
-        : and(
-            eq(albums.scope, "GLOBAL"),
-            eq(albums.status, "PUBLISHED"),
-            eq(albums.visibility, "PUBLIC")
-          );
 
     // 2. Fetch new releases from followed roster (last 6 months)
     const releases = await db
@@ -992,8 +964,7 @@ export class RecommendationsService {
       .where(
         and(
           inArray(albums.artistId, followedIds),
-          scopeFilter,
-          isNull(albums.deletedAt),
+          this.getAlbumVisibilityCondition(ctx),
           gte(albums.releaseDate, sql`CURRENT_DATE - INTERVAL '6 months'`)
         )
       )
@@ -1022,30 +993,23 @@ export class RecommendationsService {
     existingCtx?: RecommendationContext
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
+    const ver = await cacheManager.getRecVersionTag(ctx.userId);
+    const cacheKey = cacheKeys.recommendations.forgotten(
+      userId,
+      ctx.mode.toLowerCase(),
+      ver,
+      limit
+    );
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached) {
+        return JSON.parse(cached) as ScoredRecommendationTrack[];
+      }
+    } catch {}
+
     const favorites = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         pastPlays: sql<number>`count(${listeningHistory.id})::int`,
         latestPlay: sql<string>`max(${listeningHistory.playedAt})`,
       })
@@ -1057,8 +1021,7 @@ export class RecommendationsService {
         and(
           eq(listeningHistory.userId, userId),
           eq(listeningHistory.completed, true),
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx)
+          this.getSongVisibilityCondition(ctx)
         )
       )
       .groupBy(
@@ -1082,7 +1045,7 @@ export class RecommendationsService {
 
     const likedSet = await this.getUserLikedSongSet(userId, favorites.map((r) => r.id));
 
-    return favorites.map((f) => ({
+    const formatted: ScoredRecommendationTrack[] = favorites.map((f) => ({
       ...f,
       coverImageUrl: this.ensureFullUrl(f.coverImageUrl),
       moods: Array.isArray(f.moods) ? f.moods : [],
@@ -1090,6 +1053,12 @@ export class RecommendationsService {
       score: f.pastPlays,
       recommendationReason: `Rediscover a past favorite (${f.pastPlays} previous plays)`,
     }));
+
+    try {
+      await redis.set(cacheKey, JSON.stringify(formatted), "EX", 600);
+    } catch {}
+
+    return formatted;
   }
 
   // =========================================================================
@@ -1111,7 +1080,8 @@ export class RecommendationsService {
       seedSongId,
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      limit
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1120,7 +1090,7 @@ export class RecommendationsService {
       }
     } catch {}
 
-    // 1. Fetch seed song
+    // 1. Fetch seed song (enforces album release & visibility)
     const [seed] = await db
       .select({
         id: songs.id,
@@ -1133,38 +1103,18 @@ export class RecommendationsService {
         energy: songs.energy,
       })
       .from(songs)
-      .where(and(eq(songs.id, seedSongId), isNull(songs.deletedAt), this.getScopeCondition(songs, ctx)))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
+      .where(and(eq(songs.id, seedSongId), this.getSongVisibilityCondition(ctx)))
       .limit(1);
 
     if (!seed) {
       return [];
     }
 
-    // 2. Fetch candidate songs in matching genre or mood
+    // 2. Fetch candidate songs
     const candidates = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
         isInstrumental: songs.isInstrumental,
       })
@@ -1174,26 +1124,34 @@ export class RecommendationsService {
       .where(
         and(
           ne(songs.id, seedSongId),
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx),
+          this.getSongVisibilityCondition(ctx),
           eq(songs.processingStatus, "READY")
         )
       )
+      .orderBy(desc(songs.playsCount), desc(songs.likesCount))
       .limit(60);
 
-    // 3. Find co-occurring playlist songs
+    // 3. Find co-occurring playlist songs (public playlists only)
     const coOccurringPlaylistSongIds = await db
       .select({ songId: playlistSongs.songId })
       .from(playlistSongs)
+      .innerJoin(playlists, eq(playlistSongs.playlistId, playlists.id))
       .where(
         and(
           ne(playlistSongs.songId, seedSongId),
+          eq(playlists.visibility, "PUBLIC"),
           inArray(
             playlistSongs.playlistId,
             db
               .select({ playlistId: playlistSongs.playlistId })
               .from(playlistSongs)
-              .where(eq(playlistSongs.songId, seedSongId))
+              .innerJoin(playlists, eq(playlistSongs.playlistId, playlists.id))
+              .where(
+                and(
+                  eq(playlistSongs.songId, seedSongId),
+                  eq(playlists.visibility, "PUBLIC")
+                )
+              )
           )
         )
       )
@@ -1270,35 +1228,14 @@ export class RecommendationsService {
 
     const [seedRow] = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
         isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
       .leftJoin(albums, eq(songs.albumId, albums.id))
-      .where(and(eq(songs.id, seedSongId), isNull(songs.deletedAt), this.getScopeCondition(songs, ctx)))
+      .where(and(eq(songs.id, seedSongId), this.getSongVisibilityCondition(ctx)))
       .limit(1);
 
     const seedSong = seedRow
@@ -1310,17 +1247,15 @@ export class RecommendationsService {
         }
       : null;
 
+    if (!seedSong) {
+      return { seedSong: null, tracks: [] };
+    }
+
     const tracks = await this.getTrackRadio(seedSongId, limit, ctx);
 
     return { seedSong, tracks };
   }
 
-
-  // =========================================================================
-  // =========================================================================
-  // 8. CONSOLIDATED PERSONALIZED HOME FEED
-  // Single fast API call returning all personalized shelves in parallel
-  // =========================================================================
   async getPersonalizedHomeFeed(userId?: string | null): Promise<PersonalizedHomeFeed> {
     const ctx = await this.resolveContext(userId);
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
@@ -1329,72 +1264,94 @@ export class RecommendationsService {
       ctx.mode.toLowerCase(),
       ver
     );
-    try {
-      const cached = await redis.get(cacheKey);
-      if (cached) {
-        return JSON.parse(cached) as PersonalizedHomeFeed;
+
+    const feed = await cacheManager.getOrSet<PersonalizedHomeFeed>(
+      cacheKey,
+      async () => {
+        const tasteProfile = ctx.userId
+          ? await this.getUserTasteProfile(ctx.userId, ctx)
+          : {
+              topGenres: [],
+              topMoods: [],
+              avgBpm: null,
+              avgEnergy: null,
+              totalSignals: 0,
+            };
+
+        const [
+          newReleasesForYou,
+          artistRadar,
+          globalHits,
+          similarArtists,
+          moreLikeArtist,
+          moreLikeSong,
+          userPlaylists,
+          radioMixes,
+          heavyRotation,
+          forYou,
+          playlistAssisted,
+          forgottenFavorites,
+        ] = await Promise.all([
+          this.getNewReleasesForYou(ctx.userId, 8, ctx, tasteProfile),
+          ctx.userId ? this.getArtistRadar(ctx.userId, 8, ctx) : Promise.resolve([]),
+          this.getGlobalHitsForYou(ctx.userId, 8, ctx, tasteProfile),
+          this.getSimilarArtists(ctx.userId, 10, ctx),
+          this.getMoreLikeTopArtist(ctx.userId, 8, ctx),
+          this.getMoreLikeTopSong(ctx.userId, 8, ctx),
+          ctx.userId ? this.getUserPlaylistsSummary(ctx.userId, 8) : Promise.resolve([]),
+          this.getRadioMixes(ctx.userId, 5, ctx),
+          ctx.userId ? this.getHeavyRotation(ctx.userId, 6, ctx) : Promise.resolve([]),
+          ctx.userId
+            ? this.getRecommendedForYou(ctx.userId, 8, ctx, tasteProfile)
+            : Promise.resolve([]),
+          ctx.userId
+            ? this.getPlaylistAssistedRecommendations(ctx.userId, 6, ctx)
+            : Promise.resolve([]),
+          ctx.userId ? this.getForgottenFavorites(ctx.userId, 6, ctx) : Promise.resolve([]),
+        ]);
+
+        return {
+          tasteProfile,
+          newReleasesForYou,
+          artistRadar,
+          globalHits,
+          similarArtists,
+          moreLikeArtist,
+          moreLikeSong,
+          userPlaylists,
+          radioMixes,
+          heavyRotation,
+          forYou,
+          playlistAssisted,
+          forgottenFavorites,
+        };
+      },
+      300 // 5 min TTL with stampede protection; O(1) version bumps invalidate on write
+    );
+
+    return (
+      feed ?? {
+        tasteProfile: {
+          topGenres: [],
+          topMoods: [],
+          avgBpm: null,
+          avgEnergy: null,
+          totalSignals: 0,
+        },
+        newReleasesForYou: [],
+        artistRadar: [],
+        globalHits: [],
+        similarArtists: null,
+        moreLikeArtist: null,
+        moreLikeSong: null,
+        userPlaylists: [],
+        radioMixes: [],
+        heavyRotation: [],
+        forYou: [],
+        playlistAssisted: [],
+        forgottenFavorites: [],
       }
-    } catch {}
-
-    const [
-      tasteProfile,
-      newReleasesForYou,
-      artistRadar,
-      globalHits,
-      similarArtists,
-      moreLikeArtist,
-      moreLikeSong,
-      userPlaylists,
-      radioMixes,
-      heavyRotation,
-      forYou,
-      playlistAssisted,
-      forgottenFavorites,
-    ] = await Promise.all([
-      ctx.userId
-        ? this.getUserTasteProfile(ctx.userId)
-        : Promise.resolve({
-            topGenres: [],
-            topMoods: [],
-            avgBpm: null,
-            avgEnergy: null,
-            totalSignals: 0,
-          }),
-      this.getNewReleasesForYou(ctx.userId, 8, ctx),
-      ctx.userId ? this.getArtistRadar(ctx.userId, 8, ctx) : Promise.resolve([]),
-      this.getGlobalHitsForYou(ctx.userId, 8, ctx),
-      this.getSimilarArtists(ctx.userId, 10, ctx),
-      this.getMoreLikeTopArtist(ctx.userId, 8, ctx),
-      this.getMoreLikeTopSong(ctx.userId, 8, ctx),
-      ctx.userId ? this.getUserPlaylistsSummary(ctx.userId, 8) : Promise.resolve([]),
-      this.getRadioMixes(ctx.userId, 5, ctx),
-      ctx.userId ? this.getHeavyRotation(ctx.userId, 6, ctx) : Promise.resolve([]),
-      ctx.userId ? this.getRecommendedForYou(ctx.userId, 8, ctx) : Promise.resolve([]),
-      ctx.userId ? this.getPlaylistAssistedRecommendations(ctx.userId, 6, ctx) : Promise.resolve([]),
-      ctx.userId ? this.getForgottenFavorites(ctx.userId, 6, ctx) : Promise.resolve([]),
-    ]);
-
-    const feed: PersonalizedHomeFeed = {
-      tasteProfile,
-      newReleasesForYou,
-      artistRadar,
-      globalHits,
-      similarArtists,
-      moreLikeArtist,
-      moreLikeSong,
-      userPlaylists,
-      radioMixes,
-      heavyRotation,
-      forYou,
-      playlistAssisted,
-      forgottenFavorites,
-    };
-
-    try {
-      await redis.set(cacheKey, JSON.stringify(feed), "EX", 60); // 60s TTL
-    } catch {}
-
-    return feed;
+    );
   }
 
   // =========================================================================
@@ -1403,14 +1360,16 @@ export class RecommendationsService {
   async getNewReleasesForYou(
     userId?: string | null,
     limit: number = 8,
-    existingCtx?: RecommendationContext
+    existingCtx?: RecommendationContext,
+    existingTasteProfile?: TasteProfile
   ): Promise<any[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.newReleases(
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      limit
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1419,28 +1378,12 @@ export class RecommendationsService {
 
     let topGenres: string[] = [];
     if (ctx.userId) {
-      const tasteProfile = await this.getUserTasteProfile(ctx.userId);
+      const tasteProfile =
+        existingTasteProfile || (await this.getUserTasteProfile(ctx.userId, ctx));
       topGenres = tasteProfile.topGenres.map((g) => g.genre);
     }
 
-    const scopeFilter =
-      ctx.mode === "MIXED" && ctx.userId
-        ? or(
-            and(
-              eq(albums.scope, "GLOBAL"),
-              eq(albums.status, "PUBLISHED"),
-              eq(albums.visibility, "PUBLIC")
-            ),
-            and(
-              eq(albums.scope, "PERSONAL"),
-              eq(albums.uploaderUserId, ctx.userId)
-            )
-          )
-        : and(
-            eq(albums.scope, "GLOBAL"),
-            eq(albums.status, "PUBLISHED"),
-            eq(albums.visibility, "PUBLIC")
-          );
+    const visibilityFilter = this.getAlbumVisibilityCondition(ctx);
 
     let releases = await db
       .select({
@@ -1462,8 +1405,7 @@ export class RecommendationsService {
       .innerJoin(artistProfiles, eq(albums.artistId, artistProfiles.id))
       .where(
         and(
-          scopeFilter,
-          isNull(albums.deletedAt),
+          visibilityFilter,
           gte(albums.releaseDate, sql`CURRENT_DATE - INTERVAL '6 months'`),
           topGenres.length > 0 ? inArray(albums.primaryGenre, topGenres) : sql`1=1`
         )
@@ -1495,8 +1437,7 @@ export class RecommendationsService {
         .innerJoin(artistProfiles, eq(albums.artistId, artistProfiles.id))
         .where(
           and(
-            scopeFilter,
-            isNull(albums.deletedAt),
+            visibilityFilter,
             existingIds.size > 0 ? notInArray(albums.id, Array.from(existingIds)) : sql`1=1`
           )
         )
@@ -1525,14 +1466,16 @@ export class RecommendationsService {
   async getGlobalHitsForYou(
     userId?: string | null,
     limit: number = 8,
-    existingCtx?: RecommendationContext
+    existingCtx?: RecommendationContext,
+    existingTasteProfile?: TasteProfile
   ): Promise<ScoredRecommendationTrack[]> {
     const ctx = existingCtx || (await this.resolveContext(userId));
     const ver = await cacheManager.getRecVersionTag(ctx.userId);
     const cacheKey = cacheKeys.recommendations.globalHits(
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      limit
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1541,34 +1484,14 @@ export class RecommendationsService {
 
     let topGenres: string[] = [];
     if (ctx.userId) {
-      const tasteProfile = await this.getUserTasteProfile(ctx.userId);
+      const tasteProfile =
+        existingTasteProfile || (await this.getUserTasteProfile(ctx.userId, ctx));
       topGenres = tasteProfile.topGenres.map((g) => g.genre);
     }
 
     let hitsRows = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
         isInstrumental: songs.isInstrumental,
       })
@@ -1577,8 +1500,7 @@ export class RecommendationsService {
       .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx),
+          this.getSongVisibilityCondition(ctx),
           eq(songs.processingStatus, "READY"),
           topGenres.length > 0 ? inArray(songs.primaryGenre, topGenres) : sql`1=1`
         )
@@ -1592,28 +1514,7 @@ export class RecommendationsService {
 
       const topCuts = await db
         .select({
-          id: songs.id,
-          title: songs.title,
-          slug: songs.slug,
-          artistId: songs.artistId,
-          artistStageName: artistProfiles.stageName,
-          artistSlug: artistProfiles.slug,
-          artistVerified: artistProfiles.verified,
-          albumId: songs.albumId,
-          albumTitle: albums.title,
-          albumSlug: albums.slug,
-          albumType: albums.albumType,
-          coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-          durationSeconds: songs.durationSeconds,
-          audioUrl: songs.audioUrl,
-          hlsManifestUrl: songs.hlsManifestUrl,
-          primaryGenre: songs.primaryGenre,
-          subGenre: songs.subGenre,
-          moods: songs.moods,
-          bpm: songs.bpm,
-          energy: songs.energy,
-          playsCount: songs.playsCount,
-          likesCount: songs.likesCount,
+          ...this.baseTrackSelectFields,
           language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
           isInstrumental: songs.isInstrumental,
         })
@@ -1622,8 +1523,7 @@ export class RecommendationsService {
         .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
-            isNull(songs.deletedAt),
-            this.getScopeCondition(songs, ctx),
+            this.getSongVisibilityCondition(ctx),
             eq(songs.processingStatus, "READY"),
             existingIds.size > 0 ? notInArray(songs.id, Array.from(existingIds)) : sql`1=1`
           )
@@ -1670,7 +1570,8 @@ export class RecommendationsService {
     const cacheKey = cacheKeys.recommendations.moreLikeArtist(
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      limit
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1686,10 +1587,11 @@ export class RecommendationsService {
         })
         .from(listeningHistory)
         .innerJoin(songs, eq(listeningHistory.songId, songs.id))
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
             eq(listeningHistory.userId, ctx.userId),
-            this.getScopeCondition(songs, ctx)
+            this.getSongVisibilityCondition(ctx)
           )
         )
         .groupBy(songs.artistId)
@@ -1703,10 +1605,11 @@ export class RecommendationsService {
           .select({ artistId: songs.artistId })
           .from(songLikes)
           .innerJoin(songs, eq(songLikes.songId, songs.id))
+          .leftJoin(albums, eq(songs.albumId, albums.id))
           .where(
             and(
               eq(songLikes.userId, ctx.userId),
-              this.getScopeCondition(songs, ctx)
+              this.getSongVisibilityCondition(ctx)
             )
           )
           .limit(1);
@@ -1739,7 +1642,7 @@ export class RecommendationsService {
         avatarUrl: artistProfiles.avatarUrl,
       })
       .from(artistProfiles)
-      .where(eq(artistProfiles.id, targetArtistId))
+      .where(and(eq(artistProfiles.id, targetArtistId), this.getScopeCondition(artistProfiles, ctx)))
       .limit(1);
 
     if (!artist) return null;
@@ -1747,11 +1650,11 @@ export class RecommendationsService {
     const artistGenres = await db
       .select({ primaryGenre: songs.primaryGenre })
       .from(songs)
+      .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
           eq(songs.artistId, targetArtistId),
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx)
+          this.getSongVisibilityCondition(ctx)
         )
       )
       .limit(10);
@@ -1762,28 +1665,7 @@ export class RecommendationsService {
 
     const similarTracks = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
         isInstrumental: songs.isInstrumental,
       })
@@ -1793,8 +1675,7 @@ export class RecommendationsService {
       .where(
         and(
           ne(songs.artistId, targetArtistId),
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx),
+          this.getSongVisibilityCondition(ctx),
           eq(songs.processingStatus, "READY"),
           genres.length > 0 ? inArray(songs.primaryGenre, genres) : sql`1=1`
         )
@@ -1806,28 +1687,7 @@ export class RecommendationsService {
       const existingIds = new Set(similarTracks.map((t) => t.id));
       const backfill = await db
         .select({
-          id: songs.id,
-          title: songs.title,
-          slug: songs.slug,
-          artistId: songs.artistId,
-          artistStageName: artistProfiles.stageName,
-          artistSlug: artistProfiles.slug,
-          artistVerified: artistProfiles.verified,
-          albumId: songs.albumId,
-          albumTitle: albums.title,
-          albumSlug: albums.slug,
-          albumType: albums.albumType,
-          coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-          durationSeconds: songs.durationSeconds,
-          audioUrl: songs.audioUrl,
-          hlsManifestUrl: songs.hlsManifestUrl,
-          primaryGenre: songs.primaryGenre,
-          subGenre: songs.subGenre,
-          moods: songs.moods,
-          bpm: songs.bpm,
-          energy: songs.energy,
-          playsCount: songs.playsCount,
-          likesCount: songs.likesCount,
+          ...this.baseTrackSelectFields,
           language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
           isInstrumental: songs.isInstrumental,
         })
@@ -1837,8 +1697,7 @@ export class RecommendationsService {
         .where(
           and(
             ne(songs.artistId, targetArtistId),
-            isNull(songs.deletedAt),
-            this.getScopeCondition(songs, ctx),
+            this.getSongVisibilityCondition(ctx),
             eq(songs.processingStatus, "READY"),
             existingIds.size > 0 ? notInArray(songs.id, Array.from(existingIds)) : sql`1=1`
           )
@@ -1894,7 +1753,8 @@ export class RecommendationsService {
     const cacheKey = cacheKeys.recommendations.similarArtists(
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      limit
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -1910,10 +1770,11 @@ export class RecommendationsService {
         })
         .from(listeningHistory)
         .innerJoin(songs, eq(listeningHistory.songId, songs.id))
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
             eq(listeningHistory.userId, ctx.userId),
-            this.getScopeCondition(songs, ctx)
+            this.getSongVisibilityCondition(ctx)
           )
         )
         .groupBy(songs.artistId)
@@ -1927,10 +1788,11 @@ export class RecommendationsService {
           .select({ artistId: songs.artistId })
           .from(songLikes)
           .innerJoin(songs, eq(songLikes.songId, songs.id))
+          .leftJoin(albums, eq(songs.albumId, albums.id))
           .where(
             and(
               eq(songLikes.userId, ctx.userId),
-              this.getScopeCondition(songs, ctx)
+              this.getSongVisibilityCondition(ctx)
             )
           )
           .limit(1);
@@ -1963,7 +1825,7 @@ export class RecommendationsService {
         avatarUrl: artistProfiles.avatarUrl,
       })
       .from(artistProfiles)
-      .where(eq(artistProfiles.id, targetArtistId))
+      .where(and(eq(artistProfiles.id, targetArtistId), this.getScopeCondition(artistProfiles, ctx)))
       .limit(1);
 
     if (!seedArtist) return null;
@@ -1971,11 +1833,11 @@ export class RecommendationsService {
     const artistGenres = await db
       .select({ primaryGenre: songs.primaryGenre })
       .from(songs)
+      .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
           eq(songs.artistId, targetArtistId),
-          isNull(songs.deletedAt),
-          this.getScopeCondition(songs, ctx)
+          this.getSongVisibilityCondition(ctx)
         )
       )
       .limit(10);
@@ -2005,11 +1867,11 @@ export class RecommendationsService {
                 db
                   .select({ artistId: songs.artistId })
                   .from(songs)
+                  .leftJoin(albums, eq(songs.albumId, albums.id))
                   .where(
                     and(
                       inArray(songs.primaryGenre, genres),
-                      isNull(songs.deletedAt),
-                      this.getScopeCondition(songs, ctx)
+                      this.getSongVisibilityCondition(ctx)
                     )
                   )
               )
@@ -2056,11 +1918,11 @@ export class RecommendationsService {
           primaryGenre: songs.primaryGenre,
         })
         .from(songs)
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
             inArray(songs.artistId, artistIds),
-            isNull(songs.deletedAt),
-            this.getScopeCondition(songs, ctx)
+            this.getSongVisibilityCondition(ctx)
           )
         )
         .limit(50);
@@ -2132,23 +1994,24 @@ export class RecommendationsService {
       )
       .limit(1);
 
-    if (!seedArtist) return null;
+    if (!seedArtist || seedArtist.scope !== "GLOBAL") return null;
 
     const globalVer = await cacheManager.getGlobalFeedVersion();
-    const cacheKey = cacheKeys.recommendations.artistSimilar(seedArtist.id, globalVer);
+    const cacheKey = cacheKeys.recommendations.artistSimilar(seedArtist.id, globalVer, limit);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
     } catch {}
 
-    // 2. Fetch seed artist's primary genres and subgenres from catalog songs
+    // 2. Fetch seed artist's primary genres from public live catalog songs
     const artistGenres = await db
       .select({ primaryGenre: songs.primaryGenre })
       .from(songs)
+      .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
         and(
           eq(songs.artistId, seedArtist.id),
-          isNull(songs.deletedAt)
+          isPublicLiveSongCondition()
         )
       )
       .limit(20);
@@ -2179,11 +2042,11 @@ export class RecommendationsService {
                 db
                   .select({ artistId: songs.artistId })
                   .from(songs)
+                  .leftJoin(albums, eq(songs.albumId, albums.id))
                   .where(
                     and(
                       inArray(songs.primaryGenre, genres),
-                      isNull(songs.deletedAt),
-                      eq(songs.scope, "GLOBAL")
+                      isPublicLiveSongCondition()
                     )
                   )
               )
@@ -2233,11 +2096,11 @@ export class RecommendationsService {
           primaryGenre: songs.primaryGenre,
         })
         .from(songs)
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
             inArray(songs.artistId, artistIds),
-            isNull(songs.deletedAt),
-            eq(songs.scope, "GLOBAL")
+            isPublicLiveSongCondition()
           )
         )
         .limit(50);
@@ -2292,7 +2155,8 @@ export class RecommendationsService {
     const cacheKey = cacheKeys.recommendations.moreLikeSong(
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      limit
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -2308,11 +2172,12 @@ export class RecommendationsService {
         })
         .from(listeningHistory)
         .innerJoin(songs, eq(listeningHistory.songId, songs.id))
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
             eq(listeningHistory.userId, ctx.userId),
             eq(listeningHistory.completed, true),
-            this.getScopeCondition(songs, ctx)
+            this.getSongVisibilityCondition(ctx)
           )
         )
         .groupBy(listeningHistory.songId)
@@ -2326,10 +2191,11 @@ export class RecommendationsService {
           .select({ songId: songLikes.songId })
           .from(songLikes)
           .innerJoin(songs, eq(songLikes.songId, songs.id))
+          .leftJoin(albums, eq(songs.albumId, albums.id))
           .where(
             and(
               eq(songLikes.userId, ctx.userId),
-              this.getScopeCondition(songs, ctx)
+              this.getSongVisibilityCondition(ctx)
             )
           )
           .orderBy(desc(songLikes.createdAt))
@@ -2342,10 +2208,10 @@ export class RecommendationsService {
       const platformTopSong = await db
         .select({ id: songs.id })
         .from(songs)
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
-            isNull(songs.deletedAt),
-            eq(songs.scope, "GLOBAL"),
+            isPublicLiveSongCondition(),
             eq(songs.processingStatus, "READY")
           )
         )
@@ -2358,35 +2224,14 @@ export class RecommendationsService {
 
     const [seed] = await db
       .select({
-        id: songs.id,
-        title: songs.title,
-        slug: songs.slug,
-        artistId: songs.artistId,
-        artistStageName: artistProfiles.stageName,
-        artistSlug: artistProfiles.slug,
-        artistVerified: artistProfiles.verified,
-        albumId: songs.albumId,
-        albumTitle: albums.title,
-        albumSlug: albums.slug,
-        albumType: albums.albumType,
-        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-        durationSeconds: songs.durationSeconds,
-        audioUrl: songs.audioUrl,
-        hlsManifestUrl: songs.hlsManifestUrl,
-        primaryGenre: songs.primaryGenre,
-        subGenre: songs.subGenre,
-        moods: songs.moods,
-        bpm: songs.bpm,
-        energy: songs.energy,
-        playsCount: songs.playsCount,
-        likesCount: songs.likesCount,
+        ...this.baseTrackSelectFields,
         language: sql<string | null>`COALESCE(${songs.language}, ${albums.language})`,
         isInstrumental: songs.isInstrumental,
       })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
       .leftJoin(albums, eq(songs.albumId, albums.id))
-      .where(and(eq(songs.id, seedSongId), isNull(songs.deletedAt), this.getScopeCondition(songs, ctx)))
+      .where(and(eq(songs.id, seedSongId), this.getSongVisibilityCondition(ctx)))
       .limit(1);
 
     if (!seed) return null;
@@ -2418,7 +2263,7 @@ export class RecommendationsService {
     limit: number = 8
   ): Promise<UserPlaylistSummary[]> {
     const ver = await cacheManager.getRecVersionTag(userId);
-    const cacheKey = cacheKeys.recommendations.userPlaylists(userId, ver);
+    const cacheKey = cacheKeys.recommendations.userPlaylists(userId, ver, limit);
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -2432,19 +2277,25 @@ export class RecommendationsService {
         coverImageUrl: playlists.coverImageUrl,
         ownerId: playlists.ownerId,
         ownerName: users.displayName,
-        totalTracks: sql<number>`(select count(*) from playlist_songs where playlist_songs.playlist_id = ${playlists.id})::int`,
+        totalTracks: sql<number>`(SELECT count(*) FROM playlist_songs ps INNER JOIN songs s ON s.id = ps.song_id WHERE ps.playlist_id = ${playlists.id} AND s.deleted_at IS NULL)::int`,
       })
       .from(playlists)
       .innerJoin(users, eq(playlists.ownerId, users.id))
       .where(
         or(
           eq(playlists.ownerId, userId),
-          inArray(
-            playlists.id,
-            db
-              .select({ playlistId: userLibraryPlaylists.playlistId })
-              .from(userLibraryPlaylists)
-              .where(eq(userLibraryPlaylists.userId, userId))
+          and(
+            inArray(
+              playlists.id,
+              db
+                .select({ playlistId: userLibraryPlaylists.playlistId })
+                .from(userLibraryPlaylists)
+                .where(eq(userLibraryPlaylists.userId, userId))
+            ),
+            or(
+              ne(playlists.visibility, "PRIVATE"),
+              sql`EXISTS (SELECT 1 FROM playlist_collaborators pc WHERE pc.playlist_id = ${playlists.id} AND pc.user_id = ${userId})`
+            )
           )
         )
       )
@@ -2481,7 +2332,8 @@ export class RecommendationsService {
     const cacheKey = cacheKeys.recommendations.radioMixes(
       ctx.userId,
       ctx.mode.toLowerCase(),
-      ver
+      ver,
+      count
     );
     try {
       const cached = await redis.get(cacheKey);
@@ -2508,8 +2360,7 @@ export class RecommendationsService {
         .where(
           and(
             eq(listeningHistory.userId, ctx.userId),
-            isNull(songs.deletedAt),
-            this.getScopeCondition(songs, ctx)
+            this.getSongVisibilityCondition(ctx)
           )
         )
         .groupBy(songs.id, artistProfiles.stageName, albums.coverImageUrl)
@@ -2537,8 +2388,7 @@ export class RecommendationsService {
           .where(
             and(
               eq(songLikes.userId, ctx.userId),
-              isNull(songs.deletedAt),
-              this.getScopeCondition(songs, ctx),
+              this.getSongVisibilityCondition(ctx),
               existingIds.size > 0 ? notInArray(songs.id, Array.from(existingIds)) : sql`1=1`
             )
           )
@@ -2565,8 +2415,7 @@ export class RecommendationsService {
         .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
           and(
-            isNull(songs.deletedAt),
-            this.getScopeCondition(songs, ctx),
+            this.getSongVisibilityCondition(ctx),
             eq(songs.processingStatus, "READY"),
             existingIds.size > 0 ? notInArray(songs.id, Array.from(existingIds)) : sql`1=1`
           )

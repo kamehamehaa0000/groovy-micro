@@ -125,37 +125,67 @@ export const cacheKeys = {
   recommendations: {
     globalVersion: () => `groovy:rec:global_version`,
     userVersion: (userId: string) => `groovy:rec:user_version:${userId}`,
-    tasteProfile: (userId: string, ver?: string | number) =>
+    tasteProfile: (userId: string, ver?: string | number, mode = "global") =>
       ver !== undefined
-        ? `groovy:rec:taste:${userId}:v${ver}`
-        : `groovy:rec:taste:${userId}`,
-    heavyRotation: (userId: string, mode = "global", ver?: string | number) =>
+        ? `groovy:rec:taste:${userId}:${mode}:v${ver}`
+        : `groovy:rec:taste:${userId}:${mode}`,
+    heavyRotation: (
+      userId: string,
+      mode = "global",
+      ver?: string | number,
+      limit = 8
+    ) =>
       ver !== undefined
-        ? `groovy:rec:heavy_rot:${userId}:${mode}:v${ver}`
-        : `groovy:rec:heavy_rot:${userId}:${mode}`,
-    forYou: (userId: string, mode = "global", ver?: string | number) =>
+        ? `groovy:rec:heavy_rot:${userId}:${mode}:l${limit}:v${ver}`
+        : `groovy:rec:heavy_rot:${userId}:${mode}:l${limit}`,
+    forYou: (
+      userId: string,
+      mode = "global",
+      ver?: string | number,
+      limit = 10
+    ) =>
       ver !== undefined
-        ? `groovy:rec:for_you:${userId}:${mode}:v${ver}`
-        : `groovy:rec:for_you:${userId}:${mode}`,
-    radar: (userId: string, mode = "global", ver?: string | number) =>
+        ? `groovy:rec:for_you:${userId}:${mode}:l${limit}:v${ver}`
+        : `groovy:rec:for_you:${userId}:${mode}:l${limit}`,
+    radar: (
+      userId: string,
+      mode = "global",
+      ver?: string | number,
+      limit = 8
+    ) =>
       ver !== undefined
-        ? `groovy:rec:radar:${userId}:${mode}:v${ver}`
-        : `groovy:rec:radar:${userId}:${mode}`,
+        ? `groovy:rec:radar:${userId}:${mode}:l${limit}:v${ver}`
+        : `groovy:rec:radar:${userId}:${mode}:l${limit}`,
+    forgotten: (
+      userId: string,
+      mode = "global",
+      ver?: string | number,
+      limit = 8
+    ) =>
+      ver !== undefined
+        ? `groovy:rec:forgotten:${userId}:${mode}:l${limit}:v${ver}`
+        : `groovy:rec:forgotten:${userId}:${mode}:l${limit}`,
     radio: (
       songId: string,
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 15
     ) => {
       const base = userId
-        ? `groovy:rec:radio:${songId}:${userId}:${mode}`
-        : `groovy:rec:visitor:radio:${songId}`;
+        ? `groovy:rec:radio:${songId}:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:radio:${songId}:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
-    playlistAssisted: (userId: string, ver?: string | number) =>
+    playlistAssisted: (
+      userId: string,
+      ver?: string | number,
+      limit = 8,
+      mode = "global"
+    ) =>
       ver !== undefined
-        ? `groovy:rec:pl_assist:${userId}:v${ver}`
-        : `groovy:rec:pl_assist:${userId}`,
+        ? `groovy:rec:pl_assist:${userId}:${mode}:l${limit}:v${ver}`
+        : `groovy:rec:pl_assist:${userId}:${mode}:l${limit}`,
     playlistEnhance: (playlistId: string) => `groovy:rec:pl_enhance:${playlistId}`,
     homeFeed: (
       userId?: string | null,
@@ -170,71 +200,77 @@ export const cacheKeys = {
     newReleases: (
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 8
     ) => {
       const base = userId
-        ? `groovy:rec:new_rel:${userId}:${mode}`
-        : `groovy:rec:visitor:new_rel`;
+        ? `groovy:rec:new_rel:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:new_rel:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
     globalHits: (
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 8
     ) => {
       const base = userId
-        ? `groovy:rec:hits:${userId}:${mode}`
-        : `groovy:rec:visitor:hits`;
+        ? `groovy:rec:hits:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:hits:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
     similarArtists: (
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 10
     ) => {
       const base = userId
-        ? `groovy:rec:sim_art:${userId}:${mode}`
-        : `groovy:rec:visitor:sim_art`;
+        ? `groovy:rec:sim_art:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:sim_art:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
     moreLikeArtist: (
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 8
     ) => {
       const base = userId
-        ? `groovy:rec:more_art:${userId}:${mode}`
-        : `groovy:rec:visitor:more_art`;
+        ? `groovy:rec:more_art:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:more_art:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
     moreLikeSong: (
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 8
     ) => {
       const base = userId
-        ? `groovy:rec:more_song:${userId}:${mode}`
-        : `groovy:rec:visitor:more_song`;
+        ? `groovy:rec:more_song:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:more_song:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
     radioMixes: (
       userId?: string | null,
       mode = "global",
-      ver?: string | number
+      ver?: string | number,
+      limit = 5
     ) => {
       const base = userId
-        ? `groovy:rec:mixes:${userId}:${mode}`
-        : `groovy:rec:visitor:mixes`;
+        ? `groovy:rec:mixes:${userId}:${mode}:l${limit}`
+        : `groovy:rec:visitor:mixes:l${limit}`;
       return ver !== undefined ? `${base}:v${ver}` : base;
     },
-    userPlaylists: (userId: string, ver?: string | number) =>
+    userPlaylists: (userId: string, ver?: string | number, limit = 8) =>
       ver !== undefined
-        ? `groovy:rec:playlists:${userId}:v${ver}`
-        : `groovy:rec:playlists:${userId}`,
-    artistSimilar: (artistId: string, ver?: string | number) =>
+        ? `groovy:rec:playlists:${userId}:l${limit}:v${ver}`
+        : `groovy:rec:playlists:${userId}:l${limit}`,
+    artistSimilar: (artistId: string, ver?: string | number, limit = 8) =>
       ver !== undefined
-        ? `groovy:rec:art_sim:${artistId}:v${ver}`
-        : `groovy:rec:art_sim:${artistId}`,
+        ? `groovy:rec:art_sim:${artistId}:l${limit}:v${ver}`
+        : `groovy:rec:art_sim:${artistId}:l${limit}`,
   },
   users: {
     lockerSearchPref: (userId: string) =>
