@@ -16,7 +16,11 @@ import { usePlayerStore } from '../stores/player.store'
 import { useAuthModalStore } from '../stores/auth-modal.store'
 import { ProceduralCover } from '../Components/common/ProceduralCover'
 import { ReleaseActionMenu } from '../Components/common/ReleaseActionMenu'
-import { CollectionActionBar, CollectionHeader, TrackListHeader } from '../Components/collection'
+import {
+  CollectionActionBar,
+  CollectionHeader,
+  TrackListHeader,
+} from '../Components/collection'
 import { MediaGrid } from '../Components/media/MediaGrid'
 import { SectionTitle } from '../Components/ui/SectionTitle'
 import { Badge, IconButton } from '../Components/ui'
@@ -454,14 +458,20 @@ function AlbumDetailComponent() {
               <Badge tone="neutral">Unlisted Link</Badge>
             ) : null}
             {album.isExplicit ? (
-              <Badge tone="neutral" className="font-mono text-eyebrow px-1.5 font-bold">
+              <Badge
+                tone="neutral"
+                className="font-mono text-eyebrow px-1.5 font-bold"
+              >
                 E
               </Badge>
             ) : null}
             {album.isInstrumental ? (
               <Badge tone="neutral">Instrumental</Badge>
             ) : album.language ? (
-              <Badge tone="neutral">{getLanguageName(album.language) || album.language.toUpperCase()}</Badge>
+              <Badge tone="neutral">
+                {getLanguageName(album.language) ||
+                  album.language.toUpperCase()}
+              </Badge>
             ) : null}
           </>
         }
@@ -662,7 +672,7 @@ function AlbumDetailComponent() {
                 <span className="w-1.5 h-1.5 rounded-full bg-primary animate-ping" />
                 <span>Upcoming Scheduled Drop &bull; Master Vault Locked</span>
               </div>
-              <H3 className="text-title font-semibold tracking-tight text-foreground sm:text-lg sm:text-heading">
+              <H3 className="text-title font-semibold tracking-tight text-foreground sm:text-heading">
                 Official Drop:{' '}
                 {album.scheduledReleaseAt
                   ? new Date(album.scheduledReleaseAt).toLocaleString(
@@ -812,14 +822,26 @@ function AlbumDetailComponent() {
           )}
 
           {/* Release Footer: Copyright, Label, and Metadata Notice */}
-          {(album.recordLabel || album.copyrightLine || album.upc || album.releaseDate) && (
+          {(album.recordLabel ||
+            album.copyrightLine ||
+            album.upc ||
+            album.releaseDate) && (
             <div className="pt-4 pb-2 border-t border-border-soft/60 font-sans text-caption text-muted-foreground space-y-1">
               {album.releaseDate && (
-                <p>Released {new Date(album.releaseDate).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' })}</p>
+                <p>
+                  Released{' '}
+                  {new Date(album.releaseDate).toLocaleDateString(undefined, {
+                    year: 'numeric',
+                    month: 'long',
+                    day: 'numeric',
+                  })}
+                </p>
               )}
               {album.recordLabel && <p>&copy; {album.recordLabel}</p>}
               {album.copyrightLine && <p>{album.copyrightLine}</p>}
-              {album.upc && <p className="font-mono text-eyebrow">UPC: {album.upc}</p>}
+              {album.upc && (
+                <p className="font-mono text-eyebrow">UPC: {album.upc}</p>
+              )}
             </div>
           )}
         </div>
