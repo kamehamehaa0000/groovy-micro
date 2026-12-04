@@ -52,8 +52,23 @@ const isProduction = process.env.NODE_ENV === 'production'
 const port = parseInt(process.env.PORT || '4000', 10)
 const host = '0.0.0.0'
 
+const DEV_JWT_FALLBACK = 'jwt_secret_at_least_32_characters_long'
+const DEV_COOKIE_FALLBACK = 'cookie_secret_at_least_32_characters_long'
+
+if (isProduction) {
+  const jwtSecret = process.env.JWT_SECRET
+  const cookieSecret = process.env.COOKIE_SECRET
+  if (!jwtSecret || jwtSecret === DEV_JWT_FALLBACK || jwtSecret.length < 32) {
+    throw new Error('CRITICAL: JWT_SECRET must be set (>= 32 chars, non-default) in production')
+  }
+  if (!cookieSecret || cookieSecret === DEV_COOKIE_FALLBACK || cookieSecret.length < 32) {
+    throw new Error('CRITICAL: COOKIE_SECRET must be set (>= 32 chars, non-default) in production')
+  }
+}
+
 // Initialize Fastify with structured logger
 export const app = Fastify({
+  trustProxy: true,
   logger: isProduction
     ? true
     : {
@@ -82,13 +97,12 @@ export async function bootstrap(
   })
 
   await app.register(cookie, {
-    secret:
-      process.env.COOKIE_SECRET || 'cookie_secret_at_least_32_characters_long',
+    secret: process.env.COOKIE_SECRET || DEV_COOKIE_FALLBACK,
     parseOptions: {},
   })
 
   await app.register(jwt, {
-    secret: process.env.JWT_SECRET || 'jwt_secret_at_least_32_characters_long',
+    secret: process.env.JWT_SECRET || DEV_JWT_FALLBACK,
     cookie: {
       cookieName: 'access_token',
       signed: false,
@@ -98,7 +112,7 @@ export async function bootstrap(
   await app.register(rateLimit, {
     max: process.env.NODE_ENV === 'test' ? 10000 : 1000,
     timeWindow: '1 minute',
-    allowList: ['127.0.0.1', '::1'],
+    allowList: isProduction ? undefined : ['127.0.0.1', '::1'],
     redis: redis,
   })
 

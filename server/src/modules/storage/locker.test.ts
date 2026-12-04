@@ -128,7 +128,14 @@ async function runTests() {
     if (batchBody.uploads.length !== 3) {
       throw new Error(`Expected 3 signed URLs, got ${batchBody.uploads.length}`);
     }
-    console.log("   ✅ 3 Presigned URLs generated successfully for audio & cover art");
+    // Verify per-user UUID-isolated R2 keys were generated
+    if (
+      !batchBody.uploads[0].storageKey.startsWith(`audio/raw/${userAId}/song_guid_1/`) ||
+      !batchBody.uploads[2].storageKey.startsWith(`albums/${userAId}/album_guid_1/cover/`)
+    ) {
+      throw new Error(`Expected userId-scoped presigned keys, got ${JSON.stringify(batchBody.uploads)}`);
+    }
+    console.log("   ✅ 3 Presigned URLs generated successfully for audio & cover art with per-user UUID scoping");
 
     // Test that a large batch of > 100 files (e.g. 160 files for 80 songs + covers) succeeds
     const largeBatchFiles = Array.from({ length: 160 }, (_, i) => ({
@@ -219,7 +226,7 @@ async function runTests() {
           durationSeconds: 180,
           genre: "Indie Rock",
           isExplicit: false,
-          rawAudioKey: "audio/raw/demo-1/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/demo-1/original.mp3`,
         },
         {
           title: "Second Take (Acoustic)",
@@ -228,7 +235,7 @@ async function runTests() {
           durationSeconds: 210,
           genre: "Acoustic",
           isExplicit: false,
-          rawAudioKey: "audio/raw/demo-2/original.flac",
+          rawAudioKey: `audio/raw/${userAId}/demo-2/original.flac`,
         },
       ],
     };
@@ -273,7 +280,7 @@ async function runTests() {
           title: "Third Take",
           trackNumber: 1,
           durationSeconds: 195,
-          rawAudioKey: "audio/raw/demo-3/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/demo-3/original.mp3`,
         },
       ],
     };
@@ -308,13 +315,13 @@ async function runTests() {
           title: "First Take", // Duplicate of track imported in Step 4
           trackNumber: 1,
           durationSeconds: 180,
-          rawAudioKey: "audio/raw/demo-dup/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/demo-dup/original.mp3`,
         },
         {
           title: "Brand New Demo",
           trackNumber: 2,
           durationSeconds: 215,
-          rawAudioKey: "audio/raw/demo-new/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/demo-new/original.mp3`,
         },
       ],
     };
@@ -357,7 +364,7 @@ async function runTests() {
           title: "First Take",
           trackNumber: 1,
           durationSeconds: 181, // within 2s tolerance
-          rawAudioKey: "audio/raw/demo-dup-2/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/demo-dup-2/original.mp3`,
         },
       ],
     };
@@ -381,7 +388,15 @@ async function runTests() {
       method: "POST",
       url: "/api/v1/storage/bulk-import-release",
       headers: { authorization: `Bearer ${userBToken}` },
-      payload: fullDuplicatePayload,
+      payload: {
+        ...fullDuplicatePayload,
+        tracks: [
+          {
+            ...fullDuplicatePayload.tracks[0],
+            rawAudioKey: `audio/raw/${userBId}/demo-dup-2/original.mp3`,
+          },
+        ],
+      },
     });
     if (userBDupRes.statusCode !== 201) {
       throw new Error(`User B import failed: ${userBDupRes.body}`);
@@ -411,7 +426,7 @@ async function runTests() {
           title: "Mixtape Intro",
           trackNumber: 1,
           durationSeconds: 120,
-          rawAudioKey: "audio/raw/mixtape-1/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/mixtape-1/original.mp3`,
         },
       ],
     };
@@ -440,7 +455,7 @@ async function runTests() {
           title: "Mixtape Track Two",
           trackNumber: 1, // client provides 1, server recalculates to totalTracks + 1 = 2
           durationSeconds: 150,
-          rawAudioKey: "audio/raw/mixtape-2/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/mixtape-2/original.mp3`,
         },
       ],
     };
@@ -493,14 +508,14 @@ async function runTests() {
           artistName: "Drake, 21 Savage",
           trackNumber: 1,
           durationSeconds: 239,
-          rawAudioKey: "audio/raw/collab-1/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/collab-1/original.mp3`,
         },
         {
           title: "Major Distribution",
           artistName: "Drake, 21 savage", // case-insensitive duplicate of 21 Savage
           trackNumber: 2,
           durationSeconds: 170,
-          rawAudioKey: "audio/raw/collab-2/original.mp3",
+          rawAudioKey: `audio/raw/${userAId}/collab-2/original.mp3`,
         },
       ],
     };
@@ -1038,7 +1053,7 @@ async function runTests() {
             title: "No Cap (Personal Drop)",
             trackNumber: 1,
             durationSeconds: 210,
-            rawAudioKey: "audio/raw/krsna-drop/original.mp3",
+            rawAudioKey: `audio/raw/${userAId}/krsna-drop/original.mp3`,
           },
         ],
       },
@@ -1127,6 +1142,195 @@ async function runTests() {
       throw new Error("Global verified artist profile was unexpectedly deleted!");
     }
     console.log("   ✅ Global verified artist profile 'KR$NA' correctly preserved untouched");
+
+    // 13. Security & Race Hardening Tests
+    console.log("\n1️⃣3️⃣ Testing R2 Path Traversal, Ownership Validation, Intra-Batch Dedup, & Quota Lock...");
+
+    // 13a. Path traversal / bad extension rejected with 400
+    const badPresignRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/presigned-url",
+      headers: { authorization: `Bearer ${userAToken}` },
+      payload: {
+        category: "SONG_AUDIO_RAW",
+        resourceId: "../escape",
+        mimeType: "audio/mpeg",
+        fileExtension: "mp3",
+        fileSizeBytes: 1024 * 1024,
+      },
+    });
+    if (badPresignRes.statusCode !== 400) {
+      throw new Error(`Expected 400 for resourceId traversal, got ${badPresignRes.statusCode}`);
+    }
+    console.log("   ✅ Path traversal in resourceId rejected with 400");
+
+    // 13b. Query schema safeParse returns 400 on invalid query params
+    const badQueryRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/storage/personal-collection/releases?page=-5",
+      headers: { authorization: `Bearer ${userAToken}` },
+    });
+    if (badQueryRes.statusCode !== 400) {
+      throw new Error(`Expected 400 for invalid query param page=-5, got ${badQueryRes.statusCode}`);
+    }
+    console.log("   ✅ Invalid query params return clean 400 Bad Request");
+
+    // 13c. Cross-user rawAudioKey and coverImageUrl theft rejected
+    const crossUserImport = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/bulk-import-release",
+      headers: { authorization: `Bearer ${userBToken}` },
+      payload: {
+        artistName: "Thief",
+        albumTitle: "Stolen Audio",
+        tracks: [
+          {
+            title: "Stolen Track",
+            trackNumber: 1,
+            durationSeconds: 180,
+            rawAudioKey: `audio/raw/${userAId}/some-file/track.mp3`,
+          },
+        ],
+      },
+    });
+    if (crossUserImport.statusCode !== 400) {
+      throw new Error(`Expected 400 for cross-user rawAudioKey, got ${crossUserImport.statusCode}`);
+    }
+
+    const crossCoverImport = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/bulk-import-release",
+      headers: { authorization: `Bearer ${userBToken}` },
+      payload: {
+        artistName: "Thief",
+        albumTitle: "Stolen Cover",
+        coverImageUrl: `albums/${userAId}/album1/cover/pic.jpg`,
+        tracks: [
+          {
+            title: "Own Track",
+            trackNumber: 1,
+            durationSeconds: 180,
+            rawAudioKey: `audio/raw/${userBId}/own-file/track.mp3`,
+          },
+        ],
+      },
+    });
+    if (crossCoverImport.statusCode !== 400) {
+      throw new Error(`Expected 400 for cross-user coverImageUrl, got ${crossCoverImport.statusCode}`);
+    }
+    console.log("   ✅ Cross-user rawAudioKey and coverImageUrl theft blocked");
+
+    // 13d. Re-attaching an already-committed rawAudioKey rejected
+    const reuseKeyRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/bulk-import-release",
+      headers: { authorization: `Bearer ${userAToken}` },
+      payload: {
+        artistName: "Another Artist",
+        albumTitle: "Another Album",
+        tracks: [
+          {
+            title: "Different Title",
+            trackNumber: 1,
+            durationSeconds: 195,
+            rawAudioKey: `audio/raw/${userAId}/demo-3/original.mp3`,
+          },
+        ],
+      },
+    });
+    if (reuseKeyRes.statusCode !== 400) {
+      throw new Error(`Expected 400 when reusing already-committed rawAudioKey, got ${reuseKeyRes.statusCode}`);
+    }
+    console.log("   ✅ Re-attaching already-committed rawAudioKey blocked");
+
+    // 13e. Intra-batch duplicate deduplication
+    const intraBatchRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/bulk-import-release",
+      headers: { authorization: `Bearer ${userBToken}` },
+      payload: {
+        artistName: "Intra Artist",
+        albumTitle: "Intra Album",
+        tracks: [
+          {
+            title: "Duplicate Inside Batch",
+            trackNumber: 1,
+            durationSeconds: 160,
+            rawAudioKey: `audio/raw/${userBId}/intra-1/a.mp3`,
+          },
+          {
+            title: "duplicate inside batch",
+            trackNumber: 2,
+            durationSeconds: 161,
+            rawAudioKey: `audio/raw/${userBId}/intra-2/b.mp3`,
+          },
+        ],
+      },
+    });
+    if (intraBatchRes.statusCode !== 201) {
+      throw new Error(`Intra-batch dedup import failed: ${intraBatchRes.body}`);
+    }
+    const intraBatchBody = JSON.parse(intraBatchRes.body);
+    if (intraBatchBody.tracks.length !== 1 || intraBatchBody.skippedDuplicates !== 1) {
+      throw new Error(`Expected 1 track imported and 1 skippedDuplicate in intra-batch dedup, got ${intraBatchRes.body}`);
+    }
+    console.log("   ✅ Intra-batch duplicate track skipped atomically");
+
+    // 13f. Concurrent bulk imports serialized via advisory lock against quota
+    // User A currently has 1 active track ("Third Take"); set limit to 2 so only 1 more slot fits
+    await db
+      .update(subscriptionPlans)
+      .set({ features: { personal_collection_quota: 2 } })
+      .where(eq(subscriptionPlans.id, "test_low_quota_plan"));
+    await redis.del("plan:test_low_quota_plan");
+    await db
+      .update(userSubscriptions)
+      .set({ planId: "test_low_quota_plan" })
+      .where(eq(userSubscriptions.userId, userAId));
+    await entitlementsCacheService.invalidateUserEntitlements(userAId);
+
+    const [raceRes1, raceRes2] = await Promise.all([
+      app.inject({
+        method: "POST",
+        url: "/api/v1/storage/bulk-import-release",
+        headers: { authorization: `Bearer ${userAToken}` },
+        payload: {
+          artistName: "Race Artist",
+          albumTitle: "Race Album 1",
+          tracks: [
+            {
+              title: "Race Track 1",
+              trackNumber: 1,
+              durationSeconds: 140,
+              rawAudioKey: `audio/raw/${userAId}/race-1/track.mp3`,
+            },
+          ],
+        },
+      }),
+      app.inject({
+        method: "POST",
+        url: "/api/v1/storage/bulk-import-release",
+        headers: { authorization: `Bearer ${userAToken}` },
+        payload: {
+          artistName: "Race Artist",
+          albumTitle: "Race Album 2",
+          tracks: [
+            {
+              title: "Race Track 2",
+              trackNumber: 1,
+              durationSeconds: 140,
+              rawAudioKey: `audio/raw/${userAId}/race-2/track.mp3`,
+            },
+          ],
+        },
+      }),
+    ]);
+
+    const raceStatuses = [raceRes1.statusCode, raceRes2.statusCode].sort((a, b) => a - b);
+    if (raceStatuses[0] !== 201 || raceStatuses[1] !== 403) {
+      throw new Error(`Expected [201, 403] under advisory-locked concurrent quota race, got ${JSON.stringify(raceStatuses)}: ${raceRes1.body} / ${raceRes2.body}`);
+    }
+    console.log("   ✅ Concurrent bulk imports strictly serialized by pg_advisory_xact_lock (201 + 403)");
 
     console.log("\n🎉 ALL PERSONAL COLLECTION INTEGRATION TESTS PASSED! 🚀");
   } finally {

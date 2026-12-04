@@ -26,50 +26,52 @@ declare module '@fastify/jwt' {
   }
 }
 
-/**
- * PreHandler Guard: Ensures the request carries a valid, unexpired, and unrevoked JWT.
- * Validates against token_version in Redis (falling back to PostgreSQL).
- */
-export async function requireAuth(
-  request: FastifyRequest,
-  reply: FastifyReply,
-): Promise<void> {
-  let token: string | undefined
-
+function extractHeaderOrCookieToken(request: FastifyRequest): string | undefined {
   const authHeader = request.headers.authorization
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.substring(7)
-  } else if (request.cookies?.access_token) {
-    token = request.cookies.access_token
-  } else if (typeof (request.query as any)?.token === 'string') {
-    token = (request.query as any).token
+    return authHeader.substring(7)
   }
-
-  if (!token) {
-    return reply.status(401).send({
-      statusCode: 401,
-      error: 'Unauthorized',
-      message: 'Authentication required',
-    })
+  if (request.cookies?.access_token) {
+    return request.cookies.access_token
   }
+  return undefined
+}
 
+async function authenticateWithToken(
+  request: FastifyRequest,
+  token: string,
+): Promise<
+  | { ok: true; user: AuthenticatedUser }
+  | { ok: false; message: string }
+> {
   let payload: AccessTokenPayload
   try {
     payload = request.server.jwt.verify<AccessTokenPayload>(token)
   } catch (err: any) {
-    return reply.status(401).send({
-      statusCode: 401,
-      error: 'Unauthorized',
+    return {
+      ok: false,
       message:
         err.name === 'TokenExpiredError'
           ? 'Access token has expired'
           : 'Invalid access token',
-    })
+    }
   }
 
-  // Check token_version for instant revocation
-  const redisKey = cacheKeys.auth.tokenVersion(payload.sub)
-  let activeVersionStr = await redis.get(redisKey)
+  if (payload.tokenType !== 'access') {
+    return { ok: false, message: 'Invalid access token type' }
+  }
+
+  // Check token_version and suspension flag in a single Redis round-trip
+  const versionKey = cacheKeys.auth.tokenVersion(payload.sub)
+  const suspendedKey = cacheKeys.auth.suspended(payload.sub)
+  const [activeVersionStr, suspendedVal] = await redis.mget(
+    versionKey,
+    suspendedKey,
+  )
+
+  if (suspendedVal === '1') {
+    return { ok: false, message: 'Account is inactive or does not exist' }
+  }
 
   let activeVersion: number
   if (activeVersionStr !== null) {
@@ -83,16 +85,13 @@ export async function requireAuth(
       .limit(1)
 
     if (!user || !user.isActive) {
-      return reply.status(401).send({
-        statusCode: 401,
-        error: 'Unauthorized',
-        message: 'Account is inactive or does not exist',
-      })
+      await redis.set(suspendedKey, '1', 'EX', 300)
+      return { ok: false, message: 'Account is inactive or does not exist' }
     }
 
     activeVersion = user.tokenVersion
     await redis.set(
-      redisKey,
+      versionKey,
       activeVersion.toString(),
       'EX',
       REFRESH_TOKEN_TTL_SEC,
@@ -100,20 +99,84 @@ export async function requireAuth(
   }
 
   if (payload.tokenVersion < activeVersion) {
+    return {
+      ok: false,
+      message: 'Session has been revoked. Please sign in again.',
+    }
+  }
+
+  return {
+    ok: true,
+    user: {
+      id: payload.sub,
+      email: payload.email,
+      role: payload.role,
+      tokenVersion: payload.tokenVersion,
+    },
+  }
+}
+
+/**
+ * PreHandler Guard: Ensures the request carries a valid, unexpired, and unrevoked JWT
+ * via Authorization header or access_token cookie.
+ */
+export async function requireAuth(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<void> {
+  const token = extractHeaderOrCookieToken(request)
+
+  if (!token) {
     return reply.status(401).send({
       statusCode: 401,
       error: 'Unauthorized',
-      message: 'Session has been revoked. Please sign in again.',
+      message: 'Authentication required',
     })
   }
 
-  // Attach authenticated identity to Fastify request
-  request.user = {
-    id: payload.sub,
-    email: payload.email,
-    role: payload.role,
-    tokenVersion: payload.tokenVersion,
+  const authResult = await authenticateWithToken(request, token)
+  if (!authResult.ok) {
+    return reply.status(401).send({
+      statusCode: 401,
+      error: 'Unauthorized',
+      message: authResult.message,
+    })
   }
+
+  request.user = authResult.user
+}
+
+/**
+ * PreHandler Guard for SSE / sendBeacon routes that cannot attach Authorization headers
+ * natively in browser APIs and pass the short-lived access token in `?token=`.
+ */
+export async function requireStreamAuth(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<void> {
+  let token = extractHeaderOrCookieToken(request)
+  if (!token && typeof (request.query as any)?.token === 'string') {
+    token = (request.query as any).token
+  }
+
+  if (!token) {
+    return reply.status(401).send({
+      statusCode: 401,
+      error: 'Unauthorized',
+      message: 'Authentication required',
+    })
+  }
+
+  const authResult = await authenticateWithToken(request, token)
+  if (!authResult.ok) {
+    return reply.status(401).send({
+      statusCode: 401,
+      error: 'Unauthorized',
+      message: authResult.message,
+    })
+  }
+
+  request.user = authResult.user
 }
 
 /**
@@ -205,50 +268,15 @@ export async function optionalAuth(
   request: FastifyRequest,
   _reply: FastifyReply,
 ): Promise<void> {
-  let token: string | undefined
-
-  const authHeader = request.headers.authorization
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.substring(7)
-  } else if (request.cookies?.access_token) {
-    token = request.cookies.access_token
-  } else if (typeof (request.query as any)?.token === 'string') {
-    token = (request.query as any).token
-  }
-
+  const token = extractHeaderOrCookieToken(request)
   if (!token) {
     return
   }
 
   try {
-    const payload = request.server.jwt.verify<AccessTokenPayload>(token)
-
-    const redisKey = cacheKeys.auth.tokenVersion(payload.sub)
-    let activeVersionStr = await redis.get(redisKey)
-
-    let activeVersion: number
-    if (activeVersionStr !== null) {
-      activeVersion = parseInt(activeVersionStr, 10)
-    } else {
-      const [user] = await db
-        .select({ tokenVersion: users.tokenVersion, isActive: users.isActive })
-        .from(users)
-        .where(eq(users.id, payload.sub))
-        .limit(1)
-
-      if (!user || !user.isActive) {
-        return
-      }
-      activeVersion = user.tokenVersion
-    }
-
-    if (payload.tokenVersion >= activeVersion) {
-      request.user = {
-        id: payload.sub,
-        email: payload.email,
-        role: payload.role,
-        tokenVersion: payload.tokenVersion,
-      }
+    const authResult = await authenticateWithToken(request, token)
+    if (authResult.ok) {
+      request.user = authResult.user
     }
   } catch {
     // Unauthenticated/invalid token - silently continue as anonymous visitor

@@ -48,8 +48,8 @@ export const UPLOAD_PRESETS: Record<UploadCategory, UploadPresetConfig> = {
     allowedMimeTypes: ["image/jpeg", "image/png", "image/webp"],
     ttlSeconds: 600,
     isPublic: true,
-    generateKey: (_, albumId, ext) =>
-      `albums/${albumId}/cover/${randomUUID()}.${ext}`,
+    generateKey: (ownerId, albumId, ext) =>
+      `albums/${ownerId}/${albumId}/cover/${randomUUID()}.${ext}`,
   },
   PLAYLIST_COVER: {
     maxSizeBytes: 5 * 1024 * 1024, // 5 MB
@@ -78,8 +78,8 @@ export const UPLOAD_PRESETS: Record<UploadCategory, UploadPresetConfig> = {
     ],
     ttlSeconds: 1800, // 30 minutes
     isPublic: true, // Public CDN URL streamable for browser audio
-    generateKey: (_, songId, ext) =>
-      `audio/raw/${songId}/original.${ext}`,
+    generateKey: (ownerId, songId, ext) =>
+      `audio/raw/${ownerId}/${songId}/${randomUUID()}.${ext}`,
   },
   SONG_LYRICS: {
     maxSizeBytes: 1 * 1024 * 1024, // 1 MB (.lrc, .ttml, .txt)
@@ -91,8 +91,8 @@ export const UPLOAD_PRESETS: Record<UploadCategory, UploadPresetConfig> = {
     ],
     ttlSeconds: 600,
     isPublic: true,
-    generateKey: (_, songId, ext) =>
-      `audio/lyrics/${songId}/lyrics.${ext}`,
+    generateKey: (ownerId, songId, ext) =>
+      `audio/lyrics/${ownerId}/${songId}/lyrics-${randomUUID()}.${ext}`,
   },
   ARTIST_VERIFICATION_DOC: {
     maxSizeBytes: 15 * 1024 * 1024, // 15 MB

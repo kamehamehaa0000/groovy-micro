@@ -145,10 +145,14 @@ async function runTests() {
     },
   });
 
-  if (resendRes.statusCode !== 400) {
-    throw new Error(`Expected 400 Bad Request for already verified resend, got ${resendRes.statusCode}`);
+  if (resendRes.statusCode !== 200) {
+    throw new Error(`Expected 200 uniform response for resend-verification, got ${resendRes.statusCode}`);
   }
-  console.log("   ✅ Status 400 Bad Request: Correctly blocked resend for already verified account\n");
+  const resendBody = JSON.parse(resendRes.body);
+  if (!resendBody.success || !resendBody.message.includes("If an unverified account exists")) {
+    throw new Error(`Resend-verification leaked account state: ${resendRes.body}`);
+  }
+  console.log("   ✅ Status 200 OK: Uniform enumeration-safe response for already verified account\n");
 
   // --- TEST 5: Verified Login & Fresh Tokens ---
   console.log("5️⃣ Testing User Login & Password Verification for Verified Account...");
@@ -487,7 +491,135 @@ async function runTests() {
   }
   console.log("   ✅ New password successfully authenticates user (200 OK)\n");
 
-  console.log("\n🎉 ALL 13 AUTH & PASSWORD RESET INTEGRATION TESTS PASSED SUCCESSFULLY! 🚀");
+  const finalLoginData = JSON.parse(newLoginRes.body);
+  const finalAccessToken = finalLoginData.accessToken as string;
+  const finalCookieMatch = newLoginRes.headers["set-cookie"]?.toString().match(/refresh_token=([^;]+)/);
+  const finalRefreshToken = finalCookieMatch ? finalCookieMatch[1] : "";
+
+  // --- TEST 14: Token Type Confusion & Query-Token Stripping ---
+  console.log("1️⃣4️⃣ Testing Token Confusion & ?token= Query Parameter Blocking...");
+  const refreshAsBearerRes = await app.inject({
+    method: "GET",
+    url: "/api/v1/auth/me",
+    headers: { authorization: `Bearer ${finalRefreshToken}` },
+  });
+  if (refreshAsBearerRes.statusCode !== 401) {
+    throw new Error(`Expected 401 when refresh token used as Bearer access token, got ${refreshAsBearerRes.statusCode}`);
+  }
+
+  const queryTokenRes = await app.inject({
+    method: "GET",
+    url: `/api/v1/auth/me?token=${encodeURIComponent(finalAccessToken)}`,
+  });
+  if (queryTokenRes.statusCode !== 401) {
+    throw new Error(`Expected 401 when ?token= passed to standard API route, got ${queryTokenRes.statusCode}`);
+  }
+
+  const beaconLeaveRes = await app.inject({
+    method: "POST",
+    url: `/api/v1/player/session/speaker/leave?token=${encodeURIComponent(finalAccessToken)}`,
+    payload: { deviceId: "00000000-0000-0000-0000-000000000001", instanceId: "inst-1" },
+  });
+  if (beaconLeaveRes.statusCode !== 200) {
+    throw new Error(`Expected 200 for stream/beacon route with ?token=, got ${beaconLeaveRes.statusCode}: ${beaconLeaveRes.body}`);
+  }
+  console.log("   ✅ Refresh token rejected as Bearer; ?token= blocked on /me and allowed on stream/beacon route\n");
+
+  // --- TEST 15: Concurrent Refresh Race (Atomic Redis Lua) ---
+  console.log("1️⃣5️⃣ Testing Concurrent Refresh Token Rotation (Atomic Redis Lua)...");
+  const concurrentRefreshResponses = await Promise.all([
+    app.inject({ method: "POST", url: "/api/v1/auth/refresh", cookies: { refresh_token: finalRefreshToken } }),
+    app.inject({ method: "POST", url: "/api/v1/auth/refresh", cookies: { refresh_token: finalRefreshToken } }),
+    app.inject({ method: "POST", url: "/api/v1/auth/refresh", cookies: { refresh_token: finalRefreshToken } }),
+  ]);
+  for (const r of concurrentRefreshResponses) {
+    if (r.statusCode !== 200) {
+      throw new Error(`Concurrent refresh failed with ${r.statusCode}: ${r.body}`);
+    }
+  }
+  const rotatedTokens = concurrentRefreshResponses.map((r) => JSON.parse(r.body).accessToken);
+  if (new Set(rotatedTokens).size !== 1) {
+    throw new Error(`Concurrent refreshes produced divergent accessTokens: ${JSON.stringify(rotatedTokens)}`);
+  }
+  const rotatedCookieMatch = concurrentRefreshResponses[0].headers["set-cookie"]?.toString().match(/refresh_token=([^;]+)/);
+  const rotatedRefreshToken = rotatedCookieMatch ? rotatedCookieMatch[1] : "";
+  console.log("   ✅ All 3 concurrent refreshes returned the identical rotated token pair\n");
+
+  // --- TEST 16: Logout Without KEYS & Immediate Revocation ---
+  console.log("1️⃣6️⃣ Testing Logout Session Family Purge & Post-Logout Rejection...");
+  const rotatedPayload = app.jwt.verify<RefreshTokenPayload>(rotatedRefreshToken);
+  const logoutRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/auth/logout",
+    cookies: { refresh_token: rotatedRefreshToken },
+  });
+  if (logoutRes.statusCode !== 200) {
+    throw new Error(`Expected 200 from logout, got ${logoutRes.statusCode}`);
+  }
+  const familyMembersAfterLogout = await redis.smembers(cacheKeys.auth.family(rotatedPayload.familyId));
+  if (familyMembersAfterLogout.length !== 0) {
+    throw new Error(`Expected empty family set after logout, got ${JSON.stringify(familyMembersAfterLogout)}`);
+  }
+  const postLogoutRefresh = await app.inject({
+    method: "POST",
+    url: "/api/v1/auth/refresh",
+    cookies: { refresh_token: rotatedRefreshToken },
+  });
+  if (postLogoutRefresh.statusCode !== 401) {
+    throw new Error(`Expected 401 for refresh after logout, got ${postLogoutRefresh.statusCode}`);
+  }
+  console.log("   ✅ Logout purged session family cleanly and invalidated refresh token\n");
+
+  // --- TEST 17: Suspended User Blocked Even With Cached token_version ---
+  console.log("1️⃣7️⃣ Testing Suspended Account Block on Warm Redis Cache...");
+  await db.update(users).set({ isActive: false }).where(eq(users.id, createdUserId));
+  await redis.set(cacheKeys.auth.suspended(createdUserId), "1", "EX", 300);
+  const suspendedMeRes = await app.inject({
+    method: "GET",
+    url: "/api/v1/auth/me",
+    headers: { authorization: `Bearer ${finalAccessToken}` },
+  });
+  if (suspendedMeRes.statusCode !== 401) {
+    throw new Error(`Expected 401 for suspended account with cached token_version, got ${suspendedMeRes.statusCode}`);
+  }
+  await db.update(users).set({ isActive: true }).where(eq(users.id, createdUserId));
+  await redis.del(cacheKeys.auth.suspended(createdUserId));
+  console.log("   ✅ Suspended account immediately blocked despite cached token_version\n");
+
+  // --- TEST 18: MailService HTML Escaping ---
+  console.log("1️⃣8️⃣ Testing MailService HTML Escaping & Google Email Verification Guard...");
+  const { MailService } = await import("./mail.service");
+  const { AuthService } = await import("./auth.service");
+  const mailSvc = new MailService();
+  const escapedHtml = (mailSvc as any).buildHtmlTemplate(
+    '<script>alert("xss")</script>',
+    "https://groovy.app/verify?token=abc&foo=bar"
+  ) as string;
+  if (escapedHtml.includes("<script>alert")) {
+    throw new Error("MailService template failed to escape displayName HTML!");
+  }
+  if (!escapedHtml.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;")) {
+    throw new Error("MailService template missing expected HTML entities!");
+  }
+
+  const authSvc = new AuthService(app);
+  let unverifiedGoogleRejected = false;
+  try {
+    await authSvc.handleGoogleUser({
+      sub: "google-unverified-123",
+      email: "unverified@gmail.com",
+      emailVerified: false,
+      name: "Unverified",
+    });
+  } catch (err: any) {
+    if (err.statusCode === 401) unverifiedGoogleRejected = true;
+  }
+  if (!unverifiedGoogleRejected) {
+    throw new Error("handleGoogleUser failed to reject unverified Google email!");
+  }
+  console.log("   ✅ MailService escapes HTML payloads & handleGoogleUser rejects unverified email\n");
+
+  console.log("\n🎉 ALL 18 AUTH & SECURITY INTEGRATION TESTS PASSED SUCCESSFULLY! 🚀");
   } finally {
     console.log("🧹 Cleaning up auth test records...");
     if (createdUserId) {

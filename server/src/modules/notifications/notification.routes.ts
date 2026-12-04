@@ -5,7 +5,7 @@ import {
   notificationIdParamSchema,
   updateNotificationPreferencesSchema,
 } from "./notification.schemas";
-import { requireAuth } from "../auth/auth.guards";
+import { requireAuth, requireStreamAuth } from "../auth/auth.guards";
 import { redis } from "../../index";
 
 export const notificationRoutes: FastifyPluginAsync = async (fastify) => {
@@ -132,7 +132,7 @@ export const notificationRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.get(
     "/stream",
-    { preHandler: [requireAuth] },
+    { preHandler: [requireStreamAuth] },
     async (request, reply) => {
       const userId = request.user.id;
     const channelName = `notifications:events:${userId}`;

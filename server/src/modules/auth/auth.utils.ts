@@ -98,7 +98,8 @@ export async function verifyGoogleIdToken(
     const res = await fetch(
       `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(
         cleanToken
-      )}`
+      )}`,
+      { signal: AbortSignal.timeout(5000) }
     );
 
     if (!res.ok) {
@@ -108,12 +109,16 @@ export async function verifyGoogleIdToken(
     const payload = (await res.json()) as Record<string, any>;
 
     const clientId = process.env.GOOGLE_CLIENT_ID;
-    if (clientId && payload.aud !== clientId && clientId !== "dev_google_client_id") {
+    const allowDevBypass = !isProduction && clientId === "dev_google_client_id";
+    if (!allowDevBypass && (!clientId || payload.aud !== clientId)) {
       return null;
     }
 
     const isEmailVerified =
       payload.email_verified === "true" || payload.email_verified === true;
+    if (!isEmailVerified || !payload.email || !payload.sub) {
+      return null;
+    }
 
     return {
       sub: payload.sub,
@@ -148,6 +153,7 @@ export async function exchangeGoogleCodeForTokens(
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: params.toString(),
+      signal: AbortSignal.timeout(5000),
     });
 
     if (!res.ok) {

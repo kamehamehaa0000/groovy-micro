@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { PlayerService } from "./player.service";
-import { requireAuth, optionalAuth } from "../auth/auth.guards";
+import { requireAuth, requireStreamAuth, optionalAuth } from "../auth/auth.guards";
 import { redis } from "../../db/redis";
 import { cacheKeys } from "../../lib/cache/keys";
 import {
@@ -462,7 +462,7 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.post(
     "/session/speaker/leave",
-    { preHandler: [requireAuth] },
+    { preHandler: [requireStreamAuth] },
     async (request, reply) => {
       const parseResult = leaveSpeakerSchema.safeParse(request.body);
       if (!parseResult.success) {
@@ -497,7 +497,7 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.get(
     "/session/events",
-    { preHandler: [requireAuth] },
+    { preHandler: [requireStreamAuth] },
     async (request, reply) => {
       const userId = request.user.id;
       const query = request.query as { deviceId?: string; instanceId?: string };

@@ -5,6 +5,8 @@
 export const cacheKeys = {
   auth: {
     tokenVersion: (userId: string) => `user:${userId}:token_version`,
+    suspended: (userId: string) => `groovy:auth:suspended:${userId}`,
+    family: (familyId: string) => `groovy:auth:family:${familyId}`,
     session: (familyId: string, jti: string) =>
       `groovy:auth:session:${familyId}:${jti}`,
     emailVerify: (tokenHash: string) => `groovy:auth:email_verify:${tokenHash}`,

@@ -181,6 +181,7 @@ export class UsersService {
         email: user.email,
         role: user.role as UserRole,
         tokenVersion: newTokenVersion,
+        tokenType: 'access',
       }
 
       const refreshPayload: RefreshTokenPayload = {
@@ -188,6 +189,7 @@ export class UsersService {
         familyId,
         jti,
         tokenVersion: newTokenVersion,
+        tokenType: 'refresh',
       }
 
       const accessToken = this.fastify.jwt.sign(accessPayload, {
@@ -198,12 +200,16 @@ export class UsersService {
         expiresIn: REFRESH_TOKEN_TTL_SEC,
       })
 
-      await redis.set(
-        `session:${familyId}:${jti}`,
-        'active',
-        'EX',
-        REFRESH_TOKEN_TTL_SEC,
-      )
+      await Promise.all([
+        redis.set(
+          `session:${familyId}:${jti}`,
+          'active',
+          'EX',
+          REFRESH_TOKEN_TTL_SEC,
+        ),
+        redis.sadd(cacheKeys.auth.family(familyId), jti),
+        redis.expire(cacheKeys.auth.family(familyId), REFRESH_TOKEN_TTL_SEC),
+      ])
 
       tokens = { accessToken, refreshToken }
     }

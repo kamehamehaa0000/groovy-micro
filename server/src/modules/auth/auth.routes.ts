@@ -27,24 +27,35 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
    * Registers a new user, assigns free subscription, and creates outbox event.
    * Sends verification email without issuing auth tokens.
    */
-  fastify.post("/register", async (request, reply) => {
-    const parseResult = registerSchema.safeParse(request.body);
-    if (!parseResult.success) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: "Validation failed",
-        errors: parseResult.error.flatten().fieldErrors,
+  fastify.post(
+    "/register",
+    {
+      config: {
+        rateLimit: {
+          max: process.env.NODE_ENV === "test" ? 1000 : 10,
+          timeWindow: "15 minutes",
+        },
+      },
+    },
+    async (request, reply) => {
+      const parseResult = registerSchema.safeParse(request.body);
+      if (!parseResult.success) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: "Bad Request",
+          message: "Validation failed",
+          errors: parseResult.error.flatten().fieldErrors,
+        });
+      }
+
+      const result = await authService.register(parseResult.data);
+
+      return reply.status(201).send({
+        user: result.user,
+        message: result.message,
       });
     }
-
-    const result = await authService.register(parseResult.data);
-
-    return reply.status(201).send({
-      user: result.user,
-      message: result.message,
-    });
-  });
+  );
 
   /**
    * POST /verify-email
@@ -357,12 +368,8 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
     const result = await authService.handleGoogleUser(userInfo);
     setRefreshTokenCookie(reply, result.refreshToken);
 
-    // Redirect to frontend callback route with access token
-    return reply.redirect(
-      `${clientUrl}/oauth/callback?token=${encodeURIComponent(
-        result.accessToken
-      )}`
-    );
+    // Redirect to frontend callback route; client exchanges httpOnly refresh cookie via /refresh
+    return reply.redirect(`${clientUrl}/oauth/callback`);
   });
 
   /**

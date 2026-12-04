@@ -23,7 +23,7 @@ export const Route = createFileRoute("/oauth/callback")({
 function OAuthCallbackComponent() {
   const { token, error, redirect: redirectParam } = Route.useSearch();
   const navigate = useNavigate();
-  const { setAccessToken, refreshProfile, clearAuth } = useAuthStore();
+  const { setAccessToken, refreshProfile, checkAuth, clearAuth } = useAuthStore();
   const [statusText, setStatusText] = useState("Finalizing Maison Google Authentication...");
 
   useEffect(() => {
@@ -34,27 +34,41 @@ function OAuthCallbackComponent() {
       return;
     }
 
+    const completeRedirect = () => {
+      const destination = resolveRedirectTarget(
+        redirectParam || getSavedAuthRedirect()
+      );
+      clearSavedAuthRedirect();
+      navigate({ to: destination });
+    };
+
     if (token) {
       setAccessToken(token);
       refreshProfile()
-        .then(() => {
-          const destination = resolveRedirectTarget(
-            redirectParam || getSavedAuthRedirect()
-          );
-          clearSavedAuthRedirect();
-          navigate({ to: destination });
-        })
+        .then(completeRedirect)
         .catch(() => {
           clearAuth();
           setStatusText("Failed to retrieve curator profile. Returning to entrance...");
           setTimeout(() => navigate({ to: "/login" }), 2000);
         });
     } else {
-      clearAuth();
-      setStatusText("No member credentials detected. Returning to entrance...");
-      setTimeout(() => navigate({ to: "/login" }), 2000);
+      // Exchange httpOnly refresh cookie set by /api/v1/auth/google/callback for an access token
+      checkAuth()
+        .then(() => {
+          if (useAuthStore.getState().isAuthenticated) {
+            completeRedirect();
+          } else {
+            setStatusText("No member credentials detected. Returning to entrance...");
+            setTimeout(() => navigate({ to: "/login" }), 2000);
+          }
+        })
+        .catch(() => {
+          clearAuth();
+          setStatusText("Failed to verify session. Returning to entrance...");
+          setTimeout(() => navigate({ to: "/login" }), 2000);
+        });
     }
-  }, [token, error, redirectParam, setAccessToken, refreshProfile, clearAuth, navigate]);
+  }, [token, error, redirectParam, setAccessToken, refreshProfile, checkAuth, clearAuth, navigate]);
 
   return (
     <AuthShell variant="narrow">

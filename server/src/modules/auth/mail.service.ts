@@ -12,6 +12,15 @@ export interface SendPasswordResetEmailParams {
   resetUrl: string
 }
 
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 export class MailService {
   private logger?: FastifyBaseLogger
 
@@ -65,6 +74,7 @@ export class MailService {
           Accept: 'application/json',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
       })
 
       if (!response.ok) {
@@ -129,6 +139,7 @@ export class MailService {
           Accept: 'application/json',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
       })
 
       if (!response.ok) {
@@ -175,7 +186,7 @@ export class MailService {
         if (!isRetryable || attempt >= maxRetries) {
           this.logger?.error(
             { err: err.message, attempt, maxRetries },
-            'Verification email dispatch failed permanently',
+            'Email dispatch failed permanently',
           )
           throw err
         }
@@ -231,6 +242,8 @@ export class MailService {
     displayName: string,
     verificationUrl: string,
   ): string {
+    const safeDisplayName = escapeHtml(displayName)
+    const safeVerificationUrl = escapeHtml(verificationUrl)
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -505,7 +518,7 @@ export class MailService {
 
           <h1>Verify your<br>email address.</h1>
 
-          <p class="salutation">Hey ${displayName},</p>
+          <p class="salutation">Hey ${safeDisplayName},</p>
 
           <p>
             Welcome to Groovy. Before you enter the Maison and begin
@@ -517,7 +530,7 @@ export class MailService {
 
           <div class="action">
             <a
-              href="${verificationUrl}"
+              href="${safeVerificationUrl}"
               class="button"
               target="_blank"
               rel="noopener noreferrer"
@@ -534,12 +547,12 @@ export class MailService {
           <div class="fallback">
             <div class="fallback-label">Button not working?</div>
             <a
-              href="${verificationUrl}"
+              href="${safeVerificationUrl}"
               class="fallback-url"
               target="_blank"
               rel="noopener noreferrer"
             >
-              ${verificationUrl}
+              ${safeVerificationUrl}
             </a>
           </div>
         </td>
@@ -573,6 +586,8 @@ export class MailService {
     displayName: string,
     resetUrl: string,
   ): string {
+    const safeDisplayName = escapeHtml(displayName)
+    const safeResetUrl = escapeHtml(resetUrl)
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -795,7 +810,7 @@ export class MailService {
 
           <h1>Reset your<br>password.</h1>
 
-          <p class="salutation">Hey ${displayName},</p>
+          <p class="salutation">Hey ${safeDisplayName},</p>
 
           <p>
             We received a request to reset the password for your Groovy account.
@@ -806,7 +821,7 @@ export class MailService {
 
           <div class="action">
             <a
-              href="${resetUrl}"
+              href="${safeResetUrl}"
               class="button"
               target="_blank"
               rel="noopener noreferrer"
@@ -823,12 +838,12 @@ export class MailService {
           <div class="fallback">
             <div class="fallback-label">Button not working?</div>
             <a
-              href="${resetUrl}"
+              href="${safeResetUrl}"
               class="fallback-url"
               target="_blank"
               rel="noopener noreferrer"
             >
-              ${resetUrl}
+              ${safeResetUrl}
             </a>
           </div>
         </td>

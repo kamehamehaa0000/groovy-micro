@@ -59,6 +59,7 @@ async function runTests() {
         email: u.email,
         role: u.role,
         tokenVersion: u.tokenVersion,
+        tokenType: "access",
       });
 
       testUsers.push({ id: u.id, token, email: u.email, role: u.role });

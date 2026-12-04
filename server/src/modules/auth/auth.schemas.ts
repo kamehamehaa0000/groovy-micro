@@ -5,13 +5,13 @@ export type UserRole = (typeof userRoleEnum.enumValues)[number];
 
 export const registerSchema = z.object({
   email: z
-    .string({ required_error: "Email is required" })
+    .string({ error: "Email is required" })
     .trim()
     .toLowerCase()
     .email("Invalid email address")
     .max(255, "Email is too long"),
   password: z
-    .string({ required_error: "Password is required" })
+    .string({ error: "Password is required" })
     .min(8, "Password must be at least 8 characters")
     .max(72, "Password must not exceed 72 characters")
     .regex(
@@ -19,7 +19,7 @@ export const registerSchema = z.object({
       "Password must contain at least one uppercase letter, one lowercase letter, and one number"
     ),
   displayName: z
-    .string({ required_error: "Display name is required" })
+    .string({ error: "Display name is required" })
     .trim()
     .min(2, "Display name must be at least 2 characters")
     .max(100, "Display name must not exceed 100 characters"),
@@ -27,30 +27,30 @@ export const registerSchema = z.object({
 
 export const loginSchema = z.object({
   email: z
-    .string({ required_error: "Email is required" })
+    .string({ error: "Email is required" })
     .trim()
     .toLowerCase()
     .email("Invalid email address"),
   password: z
-    .string({ required_error: "Password is required" })
+    .string({ error: "Password is required" })
     .min(1, "Password is required"),
 });
 
 export const googleTokenSchema = z.object({
   idToken: z
-    .string({ required_error: "Google ID token is required" })
+    .string({ error: "Google ID token is required" })
     .min(1, "ID token cannot be empty"),
 });
 
 export const verifyEmailSchema = z.object({
   token: z
-    .string({ required_error: "Verification token is required" })
+    .string({ error: "Verification token is required" })
     .min(1, "Verification token cannot be empty"),
 });
 
 export const resendVerificationSchema = z.object({
   email: z
-    .string({ required_error: "Email is required" })
+    .string({ error: "Email is required" })
     .trim()
     .toLowerCase()
     .email("Invalid email address"),
@@ -58,7 +58,7 @@ export const resendVerificationSchema = z.object({
 
 export const forgotPasswordSchema = z.object({
   email: z
-    .string({ required_error: "Email is required" })
+    .string({ error: "Email is required" })
     .trim()
     .toLowerCase()
     .email("Invalid email address"),
@@ -66,10 +66,10 @@ export const forgotPasswordSchema = z.object({
 
 export const resetPasswordSchema = z.object({
   token: z
-    .string({ required_error: "Reset token is required" })
+    .string({ error: "Reset token is required" })
     .min(1, "Reset token cannot be empty"),
   newPassword: z
-    .string({ required_error: "New password is required" })
+    .string({ error: "New password is required" })
     .min(8, "Password must be at least 8 characters")
     .max(72, "Password must not exceed 72 characters")
     .regex(
@@ -91,6 +91,7 @@ export interface AccessTokenPayload {
   email: string;
   role: UserRole;
   tokenVersion: number;
+  tokenType: "access";
 }
 
 export interface RefreshTokenPayload {
@@ -98,6 +99,7 @@ export interface RefreshTokenPayload {
   familyId: string;
   jti: string;
   tokenVersion: number;
+  tokenType: "refresh";
 }
 
 export interface AuthenticatedUser {

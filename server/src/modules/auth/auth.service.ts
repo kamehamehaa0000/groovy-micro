@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { randomBytes, createHash } from 'crypto'
 import type { FastifyInstance } from 'fastify'
 import { db } from '../../db'
@@ -37,6 +37,31 @@ const VERIFICATION_COOLDOWN_SEC = 60 // 60 seconds
 const PASSWORD_RESET_TOKEN_TTL_SEC = 60 * 60 // 1 hour
 const PASSWORD_RESET_COOLDOWN_SEC = 60 // 60 seconds
 const SELF_PROFILE_TTL_SEC = 300 // 5 minutes
+const REFRESH_GRACE_PERIOD_MS = 30_000
+
+const ROTATE_SESSION_LUA = `
+local current = redis.call('GET', KEYS[1])
+if not current then
+  return {'MISSING', ''}
+end
+if current == 'active' then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', 120)
+  redis.call('SET', KEYS[2], 'active', 'EX', tonumber(ARGV[2]))
+  redis.call('SADD', KEYS[3], ARGV[3])
+  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[2]))
+  return {'ROTATED', ''}
+end
+local ok, parsed = pcall(cjson.decode, current)
+if not ok or type(parsed) ~= 'table' or parsed.status ~= 'rotated' or not parsed.rotatedAt then
+  return {'REUSE', ''}
+end
+local nowMs = tonumber(ARGV[4])
+local graceMs = tonumber(ARGV[5])
+if (nowMs - tonumber(parsed.rotatedAt)) < graceMs and parsed.accessToken and parsed.refreshToken then
+  return {'GRACE', current}
+end
+return {'REUSE', ''}
+`
 
 /**
  * Composite view of the authenticated user (GET /auth/me): identity, privacy and
@@ -175,6 +200,7 @@ export class AuthService {
       email: user.email,
       role: user.role,
       tokenVersion: user.tokenVersion,
+      tokenType: 'access',
     }
 
     const refreshPayload: RefreshTokenPayload = {
@@ -182,6 +208,7 @@ export class AuthService {
       familyId,
       jti,
       tokenVersion: user.tokenVersion,
+      tokenType: 'refresh',
     }
 
     const accessToken = this.fastify.jwt.sign(accessPayload, {
@@ -192,19 +219,41 @@ export class AuthService {
       expiresIn: REFRESH_TOKEN_TTL_SEC,
     })
 
-    // Store active session in Redis: session:<familyId>:<jti> = "active"
+    // Store active session and register JTI in the family set (avoids KEYS on logout)
     const sessionKey = `session:${familyId}:${jti}`
-    await redis.set(sessionKey, 'active', 'EX', REFRESH_TOKEN_TTL_SEC)
-
-    // Cache latest token_version for quick lookup
-    await redis.set(
-      cacheKeys.auth.tokenVersion(user.id),
-      user.tokenVersion.toString(),
-      'EX',
-      REFRESH_TOKEN_TTL_SEC,
-    )
+    const familyKey = cacheKeys.auth.family(familyId)
+    await Promise.all([
+      redis.set(sessionKey, 'active', 'EX', REFRESH_TOKEN_TTL_SEC),
+      redis.sadd(familyKey, jti),
+      redis.expire(familyKey, REFRESH_TOKEN_TTL_SEC),
+      redis.set(
+        cacheKeys.auth.tokenVersion(user.id),
+        user.tokenVersion.toString(),
+        'EX',
+        REFRESH_TOKEN_TTL_SEC,
+      ),
+      redis.del(cacheKeys.auth.suspended(user.id)),
+    ])
 
     return { accessToken, refreshToken }
+  }
+
+  private async revokeFamilySessions(
+    familyId: string,
+    extraJti?: string,
+  ): Promise<void> {
+    const familyKey = cacheKeys.auth.family(familyId)
+    const members = await redis.smembers(familyKey)
+    const keysToDelete = new Set<string>([familyKey])
+    for (const memberJti of members) {
+      keysToDelete.add(`session:${familyId}:${memberJti}`)
+    }
+    if (extraJti) {
+      keysToDelete.add(`session:${familyId}:${extraJti}`)
+    }
+    if (keysToDelete.size > 0) {
+      await redis.del(...keysToDelete)
+    }
   }
 
   /**
@@ -370,9 +419,22 @@ export class AuthService {
       )
     }
 
-    const { sub: userId, familyId, jti, tokenVersion } = payload
+    if (payload.tokenType !== 'refresh') {
+      throw this.fastify.httpErrors.unauthorized('Invalid refresh token type')
+    }
 
-    // 1. Verify user status
+    const { sub: userId, familyId, jti, tokenVersion } = payload
+    const sessionKey = `session:${familyId}:${jti}`
+
+    // 1. Check Redis session presence before hitting PostgreSQL
+    const preStatus = await redis.get(sessionKey)
+    if (!preStatus) {
+      throw this.fastify.httpErrors.unauthorized(
+        'Refresh token expired or invalid. Please sign in again.',
+      )
+    }
+
+    // 2. Verify user status and global tokenVersion
     const [user] = await db
       .select()
       .from(users)
@@ -380,94 +442,21 @@ export class AuthService {
       .limit(1)
 
     if (!user || !user.isActive) {
+      if (user && !user.isActive) {
+        await redis.set(cacheKeys.auth.suspended(userId), '1', 'EX', 300)
+      }
       throw this.fastify.httpErrors.unauthorized(
         'User account is inactive or not found',
       )
     }
 
-    // 2. Global revocation check
     if (user.tokenVersion !== tokenVersion) {
       throw this.fastify.httpErrors.unauthorized(
         'Session has been revoked. Please sign in again.',
       )
     }
 
-    // 3. Inspect session state in Redis
-    const sessionKey = `session:${familyId}:${jti}`
-    const sessionStatus = await redis.get(sessionKey)
-
-    // Case A: Missing session (expired naturally or evicted)
-    // Return 401 without incrementing tokenVersion (do NOT penalize legitimate expired sessions)
-    if (!sessionStatus) {
-      throw this.fastify.httpErrors.unauthorized(
-        'Refresh token expired or invalid. Please sign in again.',
-      )
-    }
-
-    // Case B: Token was already rotated — check concurrency grace window (30s)
-    if (sessionStatus !== 'active') {
-      let parsed: {
-        status?: string
-        rotatedAt?: number
-        accessToken?: string
-        refreshToken?: string
-      } | null = null
-
-      try {
-        parsed = JSON.parse(sessionStatus)
-      } catch {
-        // legacy non-JSON value
-      }
-
-      const GRACE_PERIOD_MS = 30_000 // 30s leeway for network retries and React StrictMode
-      if (
-        parsed &&
-        parsed.status === 'rotated' &&
-        parsed.rotatedAt &&
-        Date.now() - parsed.rotatedAt < GRACE_PERIOD_MS &&
-        parsed.accessToken &&
-        parsed.refreshToken
-      ) {
-        this.fastify.log.info(
-          { userId: user.id, familyId, jti },
-          'Refresh token presented within concurrency grace window. Returning rotated token pair.',
-        )
-        return {
-          accessToken: parsed.accessToken,
-          refreshToken: parsed.refreshToken,
-        }
-      }
-
-      // Case C: Reuse Detection / Theft Alert!
-      // Old token replayed past the grace window — attacker has compromised this token family!
-      const [updated] = await db
-        .update(users)
-        .set({
-          tokenVersion: user.tokenVersion + 1,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, user.id))
-        .returning({ tokenVersion: users.tokenVersion })
-
-      await redis.set(
-        cacheKeys.auth.tokenVersion(user.id),
-        updated.tokenVersion.toString(),
-        'EX',
-        REFRESH_TOKEN_TTL_SEC,
-      )
-
-      this.fastify.log.warn(
-        { userId: user.id, familyId, jti },
-        '🚨 SECURITY ALERT: Refresh token reuse detected outside grace window! All user sessions revoked.',
-      )
-
-      throw this.fastify.httpErrors.unauthorized(
-        'Security Alert: Compromised session detected. All sessions have been logged out.',
-      )
-    }
-
-    // Case D: Legitimate rotation (sessionStatus === "active")
-    // Issue brand-new pair within the same token family
+    // 3. Prepare candidate rotated tokens and perform atomic CAS rotation in Redis
     const { jti: newJti } = generateTokenIdentifiers()
 
     const accessPayload: AccessTokenPayload = {
@@ -475,6 +464,7 @@ export class AuthService {
       email: user.email,
       role: user.role,
       tokenVersion: user.tokenVersion,
+      tokenType: 'access',
     }
 
     const newRefreshPayload: RefreshTokenPayload = {
@@ -482,6 +472,7 @@ export class AuthService {
       familyId,
       jti: newJti,
       tokenVersion: user.tokenVersion,
+      tokenType: 'refresh',
     }
 
     const newAccessToken = this.fastify.jwt.sign(accessPayload, {
@@ -492,28 +483,84 @@ export class AuthService {
       expiresIn: REFRESH_TOKEN_TTL_SEC,
     })
 
-    // Mark current token as rotated with 120s TTL (allows 30s grace window + theft detection)
-    const rotatedRecord = {
+    const rotatedRecord = JSON.stringify({
       status: 'rotated',
       rotatedAt: Date.now(),
       accessToken: newAccessToken,
       refreshToken: newRefreshToken,
+    })
+
+    const luaResult = (await redis.eval(
+      ROTATE_SESSION_LUA,
+      3,
+      sessionKey,
+      `session:${familyId}:${newJti}`,
+      cacheKeys.auth.family(familyId),
+      rotatedRecord,
+      REFRESH_TOKEN_TTL_SEC.toString(),
+      newJti,
+      Date.now().toString(),
+      REFRESH_GRACE_PERIOD_MS.toString(),
+    )) as [string, string]
+
+    const outcome = luaResult?.[0]
+
+    if (outcome === 'ROTATED') {
+      return {
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken,
+      }
     }
 
-    await redis.set(sessionKey, JSON.stringify(rotatedRecord), 'EX', 120)
+    if (outcome === 'GRACE') {
+      const parsed = JSON.parse(luaResult[1]) as {
+        accessToken: string
+        refreshToken: string
+      }
+      this.fastify.log.info(
+        { userId: user.id, familyId, jti },
+        'Refresh token presented within concurrency grace window. Returning rotated token pair.',
+      )
+      return {
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+      }
+    }
 
-    // Register new session as active
-    await redis.set(
-      `session:${familyId}:${newJti}`,
-      'active',
-      'EX',
-      REFRESH_TOKEN_TTL_SEC,
+    if (outcome === 'MISSING') {
+      throw this.fastify.httpErrors.unauthorized(
+        'Refresh token expired or invalid. Please sign in again.',
+      )
+    }
+
+    // Reuse Detection / Theft Alert!
+    const [updated] = await db
+      .update(users)
+      .set({
+        tokenVersion: sql`${users.tokenVersion} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(users.id, user.id))
+      .returning({ tokenVersion: users.tokenVersion })
+
+    await Promise.all([
+      redis.set(
+        cacheKeys.auth.tokenVersion(user.id),
+        updated.tokenVersion.toString(),
+        'EX',
+        REFRESH_TOKEN_TTL_SEC,
+      ),
+      this.revokeFamilySessions(familyId, jti),
+    ])
+
+    this.fastify.log.warn(
+      { userId: user.id, familyId, jti },
+      '🚨 SECURITY ALERT: Refresh token reuse detected outside grace window! All user sessions revoked.',
     )
 
-    return {
-      accessToken: newAccessToken,
-      refreshToken: newRefreshToken,
-    }
+    throw this.fastify.httpErrors.unauthorized(
+      'Security Alert: Compromised session detected. All sessions have been logged out.',
+    )
   }
 
   /**
@@ -525,14 +572,8 @@ export class AuthService {
     try {
       const payload =
         this.fastify.jwt.verify<RefreshTokenPayload>(rawRefreshToken)
-      const sessionKey = `session:${payload.familyId}:${payload.jti}`
-      await redis.del(sessionKey)
-
-      // Purge any associated grace-window or older rotation keys for this token family
-      const familyKeys = await redis.keys(`session:${payload.familyId}:*`)
-      if (familyKeys.length > 0) {
-        await redis.del(...familyKeys)
-      }
+      if (payload.tokenType !== 'refresh') return
+      await this.revokeFamilySessions(payload.familyId, payload.jti)
     } catch {
       // If token is invalid or expired, no session cleanup needed
     }
@@ -542,25 +583,22 @@ export class AuthService {
    * Revoke all sessions for a user (e.g. password reset or manual logout all).
    */
   async revokeAllUserSessions(userId: string) {
-    const [user] = await db
-      .select({ tokenVersion: users.tokenVersion })
-      .from(users)
+    const [updated] = await db
+      .update(users)
+      .set({
+        tokenVersion: sql`${users.tokenVersion} + 1`,
+        updatedAt: new Date(),
+      })
       .where(eq(users.id, userId))
-      .limit(1)
+      .returning({ tokenVersion: users.tokenVersion })
 
-    if (!user) {
+    if (!updated) {
       throw this.fastify.httpErrors.notFound('User not found')
     }
 
-    const newVersion = user.tokenVersion + 1
-    await db
-      .update(users)
-      .set({ tokenVersion: newVersion, updatedAt: new Date() })
-      .where(eq(users.id, userId))
-
     await redis.set(
       cacheKeys.auth.tokenVersion(userId),
-      newVersion.toString(),
+      updated.tokenVersion.toString(),
       'EX',
       REFRESH_TOKEN_TTL_SEC,
     )
@@ -572,7 +610,7 @@ export class AuthService {
   async verifyEmail(rawToken: string) {
     const tokenHash = createHash('sha256').update(rawToken).digest('hex')
     const redisKey = `email_verify:${tokenHash}`
-    const userId = await redis.get(redisKey)
+    const userId = await redis.getdel(redisKey)
 
     if (!userId) {
       throw this.fastify.httpErrors.badRequest(
@@ -591,6 +629,7 @@ export class AuthService {
     }
 
     if (!user.isActive) {
+      await redis.set(cacheKeys.auth.suspended(userId), '1', 'EX', 300)
       throw this.fastify.httpErrors.forbidden('Account has been suspended')
     }
 
@@ -604,8 +643,6 @@ export class AuthService {
       .where(eq(users.id, userId))
       .returning()
 
-    // Consume verification token from Redis
-    await redis.del(redisKey)
     await redis.del(`email_verify_cooldown:${userId}`)
 
     // The composite profile reports isEmailVerified
@@ -645,23 +682,15 @@ export class AuthService {
       .where(eq(users.email, normalizedEmail))
       .limit(1)
 
-    // Email enumeration protection: return uniform response if user doesn't exist
-    if (!user) {
+    // Email enumeration protection: return uniform response when account is missing,
+    // already verified, or suspended
+    if (!user || user.isEmailVerified || !user.isActive) {
+      await runDummyPasswordCheck()
       return {
         success: true,
         message:
           'If an unverified account exists with that email, a verification link has been sent.',
       }
-    }
-
-    if (user.isEmailVerified) {
-      throw this.fastify.httpErrors.badRequest(
-        "This account's email is already verified. You can sign in directly.",
-      )
-    }
-
-    if (!user.isActive) {
-      throw this.fastify.httpErrors.forbidden('Account has been suspended')
     }
 
     // Check cooldown
@@ -676,25 +705,23 @@ export class AuthService {
     const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173'
     const verificationUrl = `${clientUrl}/verify-email?token=${rawToken}`
 
-    try {
-      await this.mailService.sendVerificationEmail({
+    this.mailService
+      .sendVerificationEmail({
         to: user.email,
         displayName: user.displayName,
         verificationUrl,
       })
-    } catch (err: any) {
-      this.fastify.log.error(
-        { err: err.message, userId: user.id },
-        'MailService failed during resendVerification',
-      )
-      throw this.fastify.httpErrors.serviceUnavailable(
-        'Unable to send verification email right now. Please try again in a few moments.',
-      )
-    }
+      .catch((err: any) => {
+        this.fastify.log.error(
+          { err: err.message, userId: user.id },
+          'MailService failed during resendVerification',
+        )
+      })
 
     return {
       success: true,
-      message: 'Verification email sent successfully. Please check your inbox.',
+      message:
+        'If an unverified account exists with that email, a verification link has been sent.',
     }
   }
 
@@ -748,18 +775,18 @@ export class AuthService {
     const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173'
     const resetUrl = `${clientUrl}/reset-password?token=${rawToken}`
 
-    try {
-      await this.mailService.sendPasswordResetEmail({
+    this.mailService
+      .sendPasswordResetEmail({
         to: user.email,
         displayName: user.displayName,
         resetUrl,
       })
-    } catch (err: any) {
-      this.fastify.log.error(
-        { err: err.message, userId: user.id },
-        'MailService failed during forgotPassword',
-      )
-    }
+      .catch((err: any) => {
+        this.fastify.log.error(
+          { err: err.message, userId: user.id },
+          'MailService failed during forgotPassword',
+        )
+      })
 
     return {
       success: true,
@@ -776,7 +803,7 @@ export class AuthService {
   async resetPassword(rawToken: string, newPassword: string) {
     const tokenHash = createHash('sha256').update(rawToken).digest('hex')
     const redisKey = `pwd_reset:${tokenHash}`
-    const userId = await redis.get(redisKey)
+    const userId = await redis.getdel(redisKey)
 
     if (!userId) {
       throw this.fastify.httpErrors.badRequest(
@@ -795,21 +822,22 @@ export class AuthService {
     }
 
     if (!user.isActive) {
+      await redis.set(cacheKeys.auth.suspended(userId), '1', 'EX', 300)
       throw this.fastify.httpErrors.forbidden('Account has been suspended')
     }
 
     const newPasswordHash = await hashPassword(newPassword)
-    const nextTokenVersion = user.tokenVersion + 1
 
-    await db.transaction(async (tx) => {
-      await tx
+    const nextTokenVersion = await db.transaction(async (tx) => {
+      const [updated] = await tx
         .update(users)
         .set({
           passwordHash: newPasswordHash,
-          tokenVersion: nextTokenVersion,
+          tokenVersion: sql`${users.tokenVersion} + 1`,
           updatedAt: new Date(),
         })
         .where(eq(users.id, userId))
+        .returning({ tokenVersion: users.tokenVersion })
 
       await tx.insert(outboxEvents).values({
         aggregateType: 'USER',
@@ -820,18 +848,18 @@ export class AuthService {
           email: user.email,
         },
       })
+
+      return updated.tokenVersion
     })
 
     // Revoke cached session / update tokenVersion in Redis
     await redis.set(
       cacheKeys.auth.tokenVersion(userId),
-      nextTokenVersion,
+      nextTokenVersion.toString(),
       'EX',
       REFRESH_TOKEN_TTL_SEC,
     )
 
-    // Consume the token from Redis
-    await redis.del(redisKey)
     await redis.del(`pwd_reset_cooldown:${user.email}`)
 
     return {
@@ -845,6 +873,11 @@ export class AuthService {
    * Google OAuth login & automatic account linking.
    */
   async handleGoogleUser(info: GoogleUserInfo) {
+    if (!info.emailVerified) {
+      throw this.fastify.httpErrors.unauthorized(
+        'Google account email is not verified',
+      )
+    }
     // 1. Search by permanent googleId
     let [user] = await db
       .select()

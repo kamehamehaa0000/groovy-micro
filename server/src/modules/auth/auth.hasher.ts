@@ -7,13 +7,16 @@ const isBunRuntime =
   typeof Bun.password.hash === "function";
 
 /**
- * Standard OWASP-recommended Argon2id parameters:
- * - memoryCost: 64 MB (65536 KiB)
- * - timeCost: 3 iterations
+ * OWASP-recommended Argon2id parameters tuned for low-RAM containers:
+ * - memoryCost: 19 MB (19456 KiB) default, configurable via ARGON2_MEMORY_COST
+ * - timeCost: 2 iterations default, configurable via ARGON2_TIME_COST
  */
+const parsedMemory = parseInt(process.env.ARGON2_MEMORY_COST || "19456", 10);
+const parsedTime = parseInt(process.env.ARGON2_TIME_COST || "2", 10);
+
 const ARGON2_CONFIG = {
-  memoryCost: 65536,
-  timeCost: 3,
+  memoryCost: Number.isFinite(parsedMemory) && parsedMemory >= 8192 ? parsedMemory : 19456,
+  timeCost: Number.isFinite(parsedTime) && parsedTime >= 1 ? parsedTime : 2,
 };
 
 /**
@@ -62,7 +65,7 @@ export async function verifyPassword(
  * Prevents user enumeration via response latency timing attacks.
  */
 const DUMMY_ARGON2_HASH =
-  "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY3OA$9b/mQ7NvZ07vJqVz3021H1j9Qn8zT6W1rO2y3L4k5J6";
+  "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQxMjM0NTY3OA$9b/mQ7NvZ07vJqVz3021H1j9Qn8zT6W1rO2y3L4k5J6";
 
 export async function runDummyPasswordCheck(): Promise<void> {
   try {

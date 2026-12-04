@@ -82,7 +82,9 @@ async function main() {
       payload: { storageKey: uploadPresign.storageKey, cleanupToken: "forged_token_value" },
     });
     console.log("✓ Tampered token returns status:", badTokenRes.statusCode);
-    if (badTokenRes.statusCode !== 403) throw new Error("Expected 403 for tampered token");
+    if (badTokenRes.statusCode !== 403 || JSON.parse(badTokenRes.body).statusCode !== 403) {
+      throw new Error("Expected numeric 403 for tampered token");
+    }
 
     // 5. Test: User B attempting to delete User A's uncommitted audio using user A's key -> 403
     const userBAttackRes = await app.inject({
@@ -92,7 +94,9 @@ async function main() {
       payload: { storageKey: uploadPresign.storageKey, cleanupToken: uploadPresign.cleanupToken },
     });
     console.log("✓ IDOR cross-user attack returns status:", userBAttackRes.statusCode);
-    if (userBAttackRes.statusCode !== 403) throw new Error("Expected 403 for cross-user delete attempt");
+    if (userBAttackRes.statusCode !== 403 || JSON.parse(userBAttackRes.body).statusCode !== 403) {
+      throw new Error("Expected numeric 403 for cross-user delete attempt");
+    }
 
     // 6. Test: Trying to delete a key outside audio/raw/ -> 400
     const wrongPrefixRes = await app.inject({
@@ -102,7 +106,9 @@ async function main() {
       payload: { storageKey: "covers/some-important-cover.jpg", cleanupToken: "dummy" },
     });
     console.log("✓ Wrong prefix returns status:", wrongPrefixRes.statusCode);
-    if (wrongPrefixRes.statusCode !== 400) throw new Error("Expected 400 for wrong prefix");
+    if (wrongPrefixRes.statusCode !== 400 || JSON.parse(wrongPrefixRes.body).statusCode !== 400) {
+      throw new Error("Expected numeric 400 for wrong prefix");
+    }
 
     // 7. Test: Valid cleanup request for uncommitted audio -> 200
     const validRes = await app.inject({

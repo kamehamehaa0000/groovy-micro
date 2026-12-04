@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+const SAFE_RESOURCE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_FILE_EXT_REGEX = /^\.?[a-zA-Z0-9]{1,16}$/;
+
 export const presignedUrlSchema = z.object({
   category: z.enum([
     "USER_AVATAR",
@@ -11,9 +14,16 @@ export const presignedUrlSchema = z.object({
     "SONG_LYRICS",
     "ARTIST_VERIFICATION_DOC",
   ]),
-  resourceId: z.string().min(1, "resourceId is required"),
+  resourceId: z
+    .string()
+    .regex(
+      SAFE_RESOURCE_ID_REGEX,
+      "resourceId must contain only alphanumeric characters, hyphens, or underscores"
+    ),
   mimeType: z.string().min(1, "mimeType is required"),
-  fileExtension: z.string().min(1, "fileExtension is required"),
+  fileExtension: z
+    .string()
+    .regex(SAFE_FILE_EXT_REGEX, "Invalid fileExtension format"),
   fileSizeBytes: z.number().int().positive("fileSizeBytes must be positive"),
 });
 
@@ -23,14 +33,21 @@ export const batchPresignedUrlsSchema = z.object({
       z.object({
         clientFileId: z.string().min(1, "clientFileId is required"),
         category: z.enum(["SONG_AUDIO_RAW", "ALBUM_COVER"]),
-        resourceId: z.string().min(1, "resourceId is required"),
+        resourceId: z
+          .string()
+          .regex(
+            SAFE_RESOURCE_ID_REGEX,
+            "resourceId must contain only alphanumeric characters, hyphens, or underscores"
+          ),
         mimeType: z.string().min(1, "mimeType is required"),
-        fileExtension: z.string().min(1, "fileExtension is required"),
+        fileExtension: z
+          .string()
+          .regex(SAFE_FILE_EXT_REGEX, "Invalid fileExtension format"),
         fileSizeBytes: z.number().int().positive("fileSizeBytes must be positive"),
       })
     )
     .min(1, "At least one file is required")
-    .max(2000, "Maximum 2000 files per batch request"),
+    .max(500, "Maximum 500 files per batch request"),
 });
 
 export const bulkImportTrackSchema = z.object({

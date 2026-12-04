@@ -2,6 +2,8 @@ import {
   PutObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
+  ListObjectsV2Command,
+  DeleteObjectsCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { s3Client } from './storage.client'
@@ -30,9 +32,21 @@ export interface LockerQuota {
   remainingSongs: number
 }
 
+function getCleanupSecret(): string {
+  const secret = process.env.JWT_SECRET
+  if (!secret) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('CRITICAL: JWT_SECRET must be configured in production')
+    }
+    return 'groovy-cleanup-secret'
+  }
+  return secret
+}
+
 function generateCleanupToken(userId: string, storageKey: string): string {
-  const secret = process.env.JWT_SECRET || 'groovy-cleanup-secret'
-  return createHmac('sha256', secret).update(`${userId}:${storageKey}`).digest('hex')
+  return createHmac('sha256', getCleanupSecret())
+    .update(`${userId}:${storageKey}`)
+    .digest('hex')
 }
 
 function verifyCleanupToken(userId: string, storageKey: string, token: string): boolean {
@@ -353,6 +367,121 @@ export class StorageService {
   }
 
   /**
+   * Deletes all objects sharing a key prefix in R2/S3 (e.g., versioned HLS directories).
+   */
+  async deletePrefix(prefix: string): Promise<void> {
+    if (!prefix || prefix.includes('..')) return
+
+    let continuationToken: string | undefined
+    do {
+      const listRes = await s3Client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucketName,
+          Prefix: prefix,
+          ContinuationToken: continuationToken,
+        }),
+      )
+
+      const keys =
+        listRes.Contents?.map((obj) => obj.Key).filter(
+          (k): k is string => Boolean(k),
+        ) ?? []
+
+      if (keys.length > 0) {
+        await s3Client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.bucketName,
+            Delete: {
+              Objects: keys.map((Key) => ({ Key })),
+              Quiet: true,
+            },
+          }),
+        )
+      }
+
+      continuationToken = listRes.IsTruncated
+        ? listRes.NextContinuationToken
+        : undefined
+    } while (continuationToken)
+  }
+
+  private extractR2Key(urlOrKey: string | null | undefined): {
+    isManagedR2: boolean
+    key: string | null
+  } {
+    if (!urlOrKey) return { isManagedR2: false, key: null }
+    const trimmed = urlOrKey.trim()
+    if (!trimmed) return { isManagedR2: false, key: null }
+
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      return { isManagedR2: true, key: trimmed.replace(/^\/+/, '') }
+    }
+
+    try {
+      const parsed = new URL(trimmed)
+      const cdnOrigin = new URL(this.cdnBaseUrl).origin
+      const isManaged =
+        parsed.origin === cdnOrigin || parsed.hostname.endsWith('.r2.dev')
+      if (!isManaged) {
+        return { isManagedR2: false, key: null }
+      }
+      return {
+        isManagedR2: true,
+        key: parsed.pathname.replace(/^\/+/, '') || null,
+      }
+    } catch {
+      return { isManagedR2: false, key: null }
+    }
+  }
+
+  private async purgeR2AssetsBestEffort(params: {
+    userId: string
+    songIds: string[]
+    rawAudioKeys: Array<string | null | undefined>
+    coverUrls?: Array<string | null | undefined>
+  }): Promise<void> {
+    const uniqueRawKeys = [...new Set(params.rawAudioKeys.filter(Boolean) as string[])]
+    const uniqueCoverKeys = [
+      ...new Set(
+        (params.coverUrls ?? [])
+          .map((u) => this.extractR2Key(u))
+          .filter(
+            (r): r is { isManagedR2: true; key: string } =>
+              r.isManagedR2 &&
+              Boolean(r.key) &&
+              r.key!.startsWith(`albums/${params.userId}/`),
+          )
+          .map((r) => r.key),
+      ),
+    ]
+
+    const tasks: Promise<unknown>[] = []
+    for (const key of uniqueRawKeys) {
+      tasks.push(
+        this.deleteObject(key).catch((err) =>
+          console.warn(`[StorageService] Failed to delete R2 raw audio key ${key}:`, err),
+        ),
+      )
+    }
+    for (const songId of params.songIds) {
+      const hlsPrefix = `audio/hls/${songId}/`
+      tasks.push(
+        this.deletePrefix(hlsPrefix).catch((err) =>
+          console.warn(`[StorageService] Failed to delete R2 HLS prefix ${hlsPrefix}:`, err),
+        ),
+      )
+    }
+    for (const coverKey of uniqueCoverKeys) {
+      tasks.push(
+        this.deleteObject(coverKey).catch((err) =>
+          console.warn(`[StorageService] Failed to delete R2 cover key ${coverKey}:`, err),
+        ),
+      )
+    }
+    await Promise.allSettled(tasks)
+  }
+
+  /**
    * Constructs public CDN URL from a storage key.
    */
   getPublicUrl(storageKey: string): string {
@@ -373,13 +502,15 @@ export class StorageService {
   }
 
   /**
-   * Calculates the user's current locker quota and remaining upload capacity.
-   * Free: 50, Premium/Pro/Student: 500, Hi-Fi: 2500 (or custom from plan features).
+   * Resolves user's plan max personal songs limit.
    */
-  async getLockerQuota(userId: string): Promise<LockerQuota> {
+  private async resolveMaxLockerSongs(userId: string): Promise<{
+    planId: string
+    maxSongs: number
+  }> {
     const userEntitlements =
       await subscriptionsService.getUserEntitlements(userId)
-    let maxSongs = 50 // Free tier default
+    let maxSongs = 1000 // Free tier default aligned with seeded plan definitions
 
     const quotaVal = userEntitlements.features?.personal_collection_quota
     if (
@@ -397,11 +528,27 @@ export class StorageService {
         plan.includes('pro') ||
         plan.includes('student')
       ) {
-        maxSongs = 1000
+        maxSongs = 5000
       }
     }
 
-    const [songCountResult] = await db
+    return {
+      planId: userEntitlements.planId || 'free',
+      maxSongs,
+    }
+  }
+
+  /**
+   * Calculates the user's current locker quota and remaining upload capacity.
+   * Free: 1000, Premium/Pro/Student/Hi-Fi: 5000 (or custom from plan features).
+   */
+  async getLockerQuota(
+    userId: string,
+    txOrDb: Pick<typeof db, 'select'> = db,
+  ): Promise<LockerQuota> {
+    const { planId, maxSongs } = await this.resolveMaxLockerSongs(userId)
+
+    const [songCountResult] = await txOrDb
       .select({ count: sql<number>`count(*)::int` })
       .from(songs)
       .where(
@@ -416,7 +563,7 @@ export class StorageService {
     const remainingSongs = Math.max(0, maxSongs - usedSongs)
 
     return {
-      planId: userEntitlements.planId || 'free',
+      planId,
       maxSongs,
       usedSongs,
       remainingSongs,
@@ -431,13 +578,36 @@ export class StorageService {
     userId: string,
     input: BulkImportReleaseInput,
   ) {
-    // 1. Quota Enforcement Gate
-    const quota = await this.getLockerQuota(userId)
-    if (quota.usedSongs + input.tracks.length > quota.maxSongs) {
-      throw new Error(
-        `Upload limit exceeded. You have ${quota.remainingSongs} personal slots remaining out of ${quota.maxSongs}. Requested import has ${input.tracks.length} track(s).`,
-      )
+    // 1. Validate caller ownership & format of all R2 keys up front
+    const expectedAudioPrefix = `audio/raw/${userId}/`
+    for (const track of input.tracks) {
+      const key = track.rawAudioKey?.trim()
+      if (
+        !key ||
+        key.includes('..') ||
+        key.includes('\\') ||
+        !key.startsWith(expectedAudioPrefix)
+      ) {
+        throw new Error('Unauthorized or invalid rawAudioKey')
+      }
     }
+
+    if (input.coverImageUrl) {
+      const coverInfo = this.extractR2Key(input.coverImageUrl)
+      if (coverInfo.isManagedR2) {
+        if (
+          !coverInfo.key ||
+          coverInfo.key.includes('..') ||
+          coverInfo.key.includes('\\') ||
+          !coverInfo.key.startsWith(`albums/${userId}/`)
+        ) {
+          throw new Error('Unauthorized or invalid coverImageUrl key')
+        }
+      }
+    }
+
+    // Resolve max quota outside transaction lock; enforce count inside transaction under advisory lock
+    const { maxSongs } = await this.resolveMaxLockerSongs(userId)
 
     const pendingTranscodeJobs: Array<{
       songId: string
@@ -445,9 +615,28 @@ export class StorageService {
       artistId: string
       title: string
     }> = []
+    const cleanupKeysAfterCommit: string[] = []
 
     const result = await db.transaction(async (tx) => {
+      // Serialize concurrent bulk imports & restores for this user
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`locker_quota:${userId}`}, 0))`,
+      )
+
       const resolvedArtists = new Map<string, typeof artistProfiles.$inferSelect>()
+
+      // Verify none of the submitted rawAudioKeys are already attached to any song in DB
+      const submittedKeys = [...new Set(input.tracks.map((t) => t.rawAudioKey))]
+      if (submittedKeys.length > 0) {
+        const existingKeyRows = await tx
+          .select({ rawAudioKey: songs.rawAudioKey })
+          .from(songs)
+          .where(inArray(songs.rawAudioKey, submittedKeys))
+          .limit(1)
+        if (existingKeyRows.length > 0) {
+          throw new Error('Submitted rawAudioKey is already referenced by an existing song')
+        }
+      }
 
       // 2. Personal Artist Deduplication: resolve primary artist of album
       const albumArtistNames = parseArtistNames(input.artistName || 'Various Artists')
@@ -475,12 +664,14 @@ export class StorageService {
           ),
         )
 
-      // Pre-resolve artists and filter out duplicate songs
+      // Pre-resolve artists and filter out duplicate songs (existing DB + intra-batch)
       const tracksToImport: Array<{
         track: (typeof input.tracks)[0]
         primaryArtist: typeof artistProfiles.$inferSelect
         featuredArtists: Array<typeof artistProfiles.$inferSelect>
       }> = []
+      const acceptedForDedup = [...existingPersonalSongs]
+      const acceptedRawKeys = new Set<string>()
       let skippedDuplicates = 0
 
       for (let i = 0; i < input.tracks.length; i++) {
@@ -513,25 +704,26 @@ export class StorageService {
         // Deduplication check: same artist, same title (case-insensitive), duration within 2s
         const normTitle = track.title.trim().toLowerCase()
         const trackDur = track.durationSeconds || 0
-        const isDuplicate = existingPersonalSongs.some(
+        const isDuplicate = acceptedForDedup.some(
           (s) =>
             s.artistId === primaryTrackArtist.id &&
             s.title.trim().toLowerCase() === normTitle &&
             Math.abs((s.durationSeconds || 0) - trackDur) <= 2,
         )
 
-        if (isDuplicate) {
+        if (isDuplicate || acceptedRawKeys.has(track.rawAudioKey)) {
           skippedDuplicates++
-          // Fire-and-forget immediate cleanup of the uploaded raw audio
-          if (track.rawAudioKey) {
-            this.deleteObject(track.rawAudioKey).catch((err) =>
-              console.warn(
-                `[StorageService] Failed to cleanup duplicate R2 raw audio key: ${track.rawAudioKey}`,
-                err,
-              ),
-            )
+          if (track.rawAudioKey && !acceptedRawKeys.has(track.rawAudioKey)) {
+            cleanupKeysAfterCommit.push(track.rawAudioKey)
           }
         } else {
+          acceptedRawKeys.add(track.rawAudioKey)
+          acceptedForDedup.push({
+            id: `pending-${i}`,
+            title: track.title,
+            artistId: primaryTrackArtist.id,
+            durationSeconds: track.durationSeconds || 0,
+          })
           tracksToImport.push({
             track,
             primaryArtist: primaryTrackArtist,
@@ -544,16 +736,9 @@ export class StorageService {
       if (tracksToImport.length === 0) {
         // Also clean up uploaded cover art if a new cover was provided for this skipped release
         if (input.coverImageUrl && !input.existingAlbumId) {
-          const coverKey = input.coverImageUrl
-            .replace(this.cdnBaseUrl, '')
-            .replace(/^\/+/, '')
-          if (coverKey && !coverKey.startsWith('http')) {
-            this.deleteObject(coverKey).catch((err) =>
-              console.warn(
-                `[StorageService] Failed to cleanup orphaned cover art: ${coverKey}`,
-                err,
-              ),
-            )
+          const coverInfo = this.extractR2Key(input.coverImageUrl)
+          if (coverInfo.isManagedR2 && coverInfo.key) {
+            cleanupKeysAfterCommit.push(coverInfo.key)
           }
         }
 
@@ -565,6 +750,27 @@ export class StorageService {
           message:
             'All tracks in this release already exist in your personal collection',
         }
+      }
+
+      // Race-free quota enforcement inside advisory-locked transaction
+      const [usedCountRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(songs)
+        .where(
+          and(
+            eq(songs.uploaderUserId, userId),
+            eq(songs.scope, 'PERSONAL'),
+            isNull(songs.deletedAt),
+          ),
+        )
+      const usedSongs = Number(usedCountRow?.count || 0)
+      if (usedSongs + tracksToImport.length > maxSongs) {
+        const remainingSongs = Math.max(0, maxSongs - usedSongs)
+        const quotaErr = new Error(
+          `Upload limit exceeded. You have ${remainingSongs} personal slots remaining out of ${maxSongs}. Requested import has ${tracksToImport.length} new track(s).`,
+        )
+        ;(quotaErr as any).statusCode = 403
+        throw quotaErr
       }
 
       // 3. Resolve or Create Personal Album
@@ -710,13 +916,13 @@ export class StorageService {
           title: song.title,
         }
 
-        // Transactional Outbox record
+        // Transactional Outbox record (publishedAt stays null until BullMQ enqueue succeeds)
         await tx.insert(outboxEvents).values({
           aggregateType: 'SONG',
           aggregateId: song.id,
           eventType: 'SONG_UPLOADED',
           payload: jobPayload,
-          publishedAt: new Date(),
+          publishedAt: null,
         })
 
         pendingTranscodeJobs.push(jobPayload)
@@ -753,15 +959,41 @@ export class StorageService {
       }
     })
 
-    // 5. Fast-path BullMQ Transcode Dispatch
-    for (const job of pendingTranscodeJobs) {
-      enqueueTranscodeJob(job).catch((err) => {
-        console.warn(
-          `[BulkImport] Fast-path transcode dispatch warning for song ${job.songId}:`,
-          err.message,
-        )
-      })
+    // 5. Cleanup skipped duplicate R2 objects after DB commit
+    if (cleanupKeysAfterCommit.length > 0) {
+      Promise.allSettled(
+        cleanupKeysAfterCommit.map((k) =>
+          this.deleteObject(k).catch((err) =>
+            console.warn(`[StorageService] Failed to cleanup duplicate R2 key ${k}:`, err),
+          ),
+        ),
+      ).catch(() => {})
     }
+
+    // 6. Fast-path BullMQ Transcode Dispatch; mark outbox publishedAt only on confirmed enqueue
+    await Promise.allSettled(
+      pendingTranscodeJobs.map(async (job) => {
+        try {
+          await enqueueTranscodeJob(job)
+          await db
+            .update(outboxEvents)
+            .set({ publishedAt: new Date() })
+            .where(
+              and(
+                eq(outboxEvents.aggregateType, 'SONG'),
+                eq(outboxEvents.aggregateId, job.songId),
+                eq(outboxEvents.eventType, 'SONG_UPLOADED'),
+                isNull(outboxEvents.publishedAt),
+              ),
+            )
+        } catch (err: any) {
+          console.warn(
+            `[BulkImport] Fast-path transcode dispatch warning for song ${job.songId}:`,
+            err.message,
+          )
+        }
+      }),
+    )
 
     return result
   }
@@ -1210,15 +1442,31 @@ export class StorageService {
       throw new Error('Song not found in recycle bin')
     }
 
-    // 1. Quota check: ensure user has at least 1 free slot
-    const quota = await this.getLockerQuota(userId)
-    if (quota.usedSongs + 1 > quota.maxSongs) {
-      throw new Error(
-        `Cannot restore song: personal collection quota exceeded (${quota.usedSongs}/${quota.maxSongs} slots used)`
-      )
-    }
+    // 1. Resolve max quota outside transaction, then enforce atomically inside transaction
+    const { maxSongs } = await this.resolveMaxLockerSongs(userId)
 
     await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`locker_quota:${userId}`}, 0))`,
+      )
+
+      const [usedRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(songs)
+        .where(
+          and(
+            eq(songs.uploaderUserId, userId),
+            eq(songs.scope, 'PERSONAL'),
+            isNull(songs.deletedAt),
+          ),
+        )
+      const usedSongs = Number(usedRow?.count || 0)
+      if (usedSongs + 1 > maxSongs) {
+        throw new Error(
+          `Cannot restore song: personal collection quota exceeded (${usedSongs}/${maxSongs} slots used)`,
+        )
+      }
+
       // 2. Restore the song
       await tx.update(songs).set({ deletedAt: null }).where(eq(songs.id, songId))
 
@@ -1307,15 +1555,31 @@ export class StorageService {
         ),
       )
 
-    // Quota validation for restoring all trashed tracks
-    const quota = await this.getLockerQuota(userId)
-    if (quota.usedSongs + trashedTracks.length > quota.maxSongs) {
-      throw new Error(
-        `Cannot restore release: restoring ${trashedTracks.length} song(s) would exceed your quota (${quota.usedSongs}/${quota.maxSongs} slots used)`
-      )
-    }
+    // Quota validation for restoring all trashed tracks under per-user advisory lock
+    const { maxSongs } = await this.resolveMaxLockerSongs(userId)
 
     await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`locker_quota:${userId}`}, 0))`,
+      )
+
+      const [usedRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(songs)
+        .where(
+          and(
+            eq(songs.uploaderUserId, userId),
+            eq(songs.scope, 'PERSONAL'),
+            isNull(songs.deletedAt),
+          ),
+        )
+      const usedSongs = Number(usedRow?.count || 0)
+      if (usedSongs + trashedTracks.length > maxSongs) {
+        throw new Error(
+          `Cannot restore release: restoring ${trashedTracks.length} song(s) would exceed your quota (${usedSongs}/${maxSongs} slots used)`,
+        )
+      }
+
       // 1. Restore the album
       await tx
         .update(albums)
@@ -1404,12 +1668,8 @@ export class StorageService {
       ...songCreditsRows.map((r) => r.artistId),
     ].filter(Boolean) as string[]
 
-    // 1. Delete raw audio from Cloudflare R2
-    if (song.rawAudioKey) {
-      await this.deleteObject(song.rawAudioKey)
-    }
-
-    // 2. Delete database records in transaction
+    // 1. Delete database records in transaction BEFORE purging R2 objects
+    let deletedAlbumCoverUrl: string | null = null
     await db.transaction(async (tx) => {
       await tx.delete(songCredits).where(eq(songCredits.songId, songId))
       await tx.delete(songs).where(eq(songs.id, songId))
@@ -1428,7 +1688,11 @@ export class StorageService {
           .limit(1)
 
         if (anyTracksLeft.length === 0) {
-          await tx.delete(albums).where(eq(albums.id, song.albumId))
+          const [deletedAlbum] = await tx
+            .delete(albums)
+            .where(eq(albums.id, song.albumId))
+            .returning({ coverImageUrl: albums.coverImageUrl })
+          deletedAlbumCoverUrl = deletedAlbum?.coverImageUrl ?? null
         } else {
           const totalDuration = remainingActive.reduce(
             (acc, s) => acc + (s.durationSeconds || 0),
@@ -1446,6 +1710,14 @@ export class StorageService {
 
       // Cleanup any sandboxed personal artists that now have 0 songs, 0 credits, and 0 albums
       await cleanupOrphanedPersonalArtists(tx, userId, candidateArtistIds)
+    })
+
+    // 2. Purge R2 raw audio, HLS prefix, and orphaned cover art post-commit
+    await this.purgeR2AssetsBestEffort({
+      userId,
+      songIds: [songId],
+      rawAudioKeys: [song.rawAudioKey],
+      coverUrls: deletedAlbumCoverUrl ? [deletedAlbumCoverUrl] : [],
     })
 
     await cacheManager.invalidate(cacheKeys.catalog.song(songId))
@@ -1506,14 +1778,7 @@ export class StorageService {
       ]
     }
 
-    // 1. Delete all audio files from R2
-    for (const song of albumSongs) {
-      if (song.rawAudioKey) {
-        await this.deleteObject(song.rawAudioKey)
-      }
-    }
-
-    // 2. Delete database records in transaction
+    // 1. Delete database records in transaction BEFORE purging R2 objects
     await db.transaction(async (tx) => {
       if (songIds.length > 0) {
         await tx.delete(songCredits).where(inArray(songCredits.songId, songIds))
@@ -1523,6 +1788,14 @@ export class StorageService {
 
       // Cleanup any sandboxed personal artists that now have 0 songs, 0 credits, and 0 albums
       await cleanupOrphanedPersonalArtists(tx, userId, candidateArtistIds)
+    })
+
+    // 2. Purge all R2 audio, HLS prefixes, and album cover art post-commit
+    await this.purgeR2AssetsBestEffort({
+      userId,
+      songIds,
+      rawAudioKeys: albumSongs.map((s) => s.rawAudioKey),
+      coverUrls: album.coverImageUrl ? [album.coverImageUrl] : [],
     })
 
     await cacheManager.invalidate(cacheKeys.catalog.album(albumId))
@@ -1564,7 +1837,11 @@ export class StorageService {
       )
 
     const trashedAlbums = await db
-      .select({ id: albums.id, artistId: albums.artistId })
+      .select({
+        id: albums.id,
+        artistId: albums.artistId,
+        coverImageUrl: albums.coverImageUrl,
+      })
       .from(albums)
       .where(
         and(
@@ -1591,14 +1868,7 @@ export class StorageService {
       ]
     }
 
-    // 1. Purge all R2 files
-    for (const song of trashedSongs) {
-      if (song.rawAudioKey) {
-        await this.deleteObject(song.rawAudioKey)
-      }
-    }
-
-    // 2. Delete in database transaction
+    // 1. Delete in database transaction BEFORE purging R2 objects
     await db.transaction(async (tx) => {
       if (songIds.length > 0) {
         await tx.delete(songCredits).where(inArray(songCredits.songId, songIds))
@@ -1612,6 +1882,14 @@ export class StorageService {
 
       // Cleanup any sandboxed personal artists that now have 0 songs, 0 credits, and 0 albums
       await cleanupOrphanedPersonalArtists(tx, userId, candidateArtistIds)
+    })
+
+    // 2. Purge all R2 audio, HLS prefixes, and trashed album cover art post-commit
+    await this.purgeR2AssetsBestEffort({
+      userId,
+      songIds,
+      rawAudioKeys: trashedSongs.map((s) => s.rawAudioKey),
+      coverUrls: trashedAlbums.map((a) => a.coverImageUrl),
     })
 
     // Invalidate caches

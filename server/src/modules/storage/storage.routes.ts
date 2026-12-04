@@ -1,7 +1,10 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { eq } from 'drizzle-orm'
 import { db } from '../../db'
-import { artistProfiles, playlists } from '../../db/schema'
+import { artistProfiles, playlists, songs, albums } from '../../db/schema'
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 import { StorageService } from './storage.service'
 import { requireAuth, resolveUserRole } from '../auth'
 import type { UploadCategory } from './storage.presets'
@@ -37,10 +40,18 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
    * Returns personal releases and tracks stored in the user's personal collection.
    */
   const handleGetPersonalReleases = async (request: any, reply: any) => {
-    const query = personalReleasesQuerySchema.parse(request.query)
+    const parseResult = personalReleasesQuerySchema.safeParse(request.query)
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid query parameters',
+        errors: parseResult.error.flatten().fieldErrors,
+      })
+    }
     const result = await storageService.getUserLockerReleases(
       request.user.id,
-      query,
+      parseResult.data,
     )
     return reply.status(200).send(result)
   }
@@ -62,10 +73,18 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
    * Returns personal sandboxed artists created by the user with release & track counts.
    */
   const handleGetPersonalArtists = async (request: any, reply: any) => {
-    const query = personalArtistsQuerySchema.parse(request.query)
+    const parseResult = personalArtistsQuerySchema.safeParse(request.query)
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid query parameters',
+        errors: parseResult.error.flatten().fieldErrors,
+      })
+    }
     const result = await storageService.getUserPersonalArtists(
       request.user.id,
-      query,
+      parseResult.data,
     )
     return reply.status(200).send(result)
   }
@@ -87,10 +106,18 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
    * Retrieves flat personal tracks for direct playback or shuffle.
    */
   const handleGetPersonalTracks = async (request: any, reply: any) => {
-    const query = personalTracksQuerySchema.parse(request.query)
+    const parseResult = personalTracksQuerySchema.safeParse(request.query)
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Invalid query parameters',
+        errors: parseResult.error.flatten().fieldErrors,
+      })
+    }
     const result = await storageService.getUserPersonalTracks(
       request.user.id,
-      query,
+      parseResult.data,
     )
     return reply.status(200).send(result)
   }
@@ -487,9 +514,10 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
         )
         return reply.status(201).send(result)
       } catch (err: any) {
-        return reply.status(400).send({
-          statusCode: 400,
-          error: 'Bad Request',
+        const status = err.statusCode === 403 ? 403 : 400
+        return reply.status(status).send({
+          statusCode: status,
+          error: status === 403 ? 'Forbidden' : 'Bad Request',
           message: err.message || 'Bulk import failed',
         })
       }
@@ -567,7 +595,35 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
 
         case 'ALBUM_COVER':
         case 'SONG_AUDIO_RAW': {
-          // Both verified artists and standard users (via personal locker quota) are authorized
+          // Both verified artists and standard users (via personal locker quota) are authorized.
+          // If referencing an existing album UUID, verify ownership before issuing a cover upload URL.
+          if (category === 'ALBUM_COVER' && role !== 'ADMIN' && UUID_REGEX.test(resourceId)) {
+            const [existingAlbum] = await db
+              .select({
+                uploaderUserId: albums.uploaderUserId,
+                artistUserId: artistProfiles.userId,
+                artistOwnerId: artistProfiles.ownerUserId,
+              })
+              .from(albums)
+              .leftJoin(artistProfiles, eq(albums.artistId, artistProfiles.id))
+              .where(eq(albums.id, resourceId))
+              .limit(1)
+
+            if (existingAlbum) {
+              const isOwner =
+                existingAlbum.uploaderUserId === user.id ||
+                existingAlbum.artistUserId === user.id ||
+                existingAlbum.artistOwnerId === user.id
+              if (!isOwner) {
+                return reply.status(403).send({
+                  statusCode: 403,
+                  error: 'Forbidden',
+                  message: 'You do not own this release',
+                })
+              }
+            }
+          }
+
           if (role !== 'ARTIST' && role !== 'ADMIN') {
             if (category === 'SONG_AUDIO_RAW') {
               const quota = await storageService.getLockerQuota(user.id)
@@ -592,6 +648,31 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
               message:
                 'Artist or Admin privileges required to upload catalog media',
             })
+          }
+
+          if (role === 'ARTIST' && UUID_REGEX.test(resourceId)) {
+            const [existingSong] = await db
+              .select({
+                uploaderUserId: songs.uploaderUserId,
+                artistUserId: artistProfiles.userId,
+              })
+              .from(songs)
+              .leftJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+              .where(eq(songs.id, resourceId))
+              .limit(1)
+
+            if (existingSong) {
+              const isOwner =
+                existingSong.uploaderUserId === user.id ||
+                existingSong.artistUserId === user.id
+              if (!isOwner) {
+                return reply.status(403).send({
+                  statusCode: 403,
+                  error: 'Forbidden',
+                  message: 'You do not own this song',
+                })
+              }
+            }
           }
           break
         }
@@ -671,10 +752,12 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
           err.message.includes('Unauthorized') ||
           err.message.includes('cleanup token')
         const isConflict = err.message.includes('actively referenced')
+        const statusCode = isForbidden ? 403 : isConflict ? 409 : 400
         return reply
-          .status(isForbidden ? 403 : isConflict ? 409 : 400)
+          .status(statusCode)
           .send({
-            statusCode: isForbidden
+            statusCode,
+            error: isForbidden
               ? 'Forbidden'
               : isConflict
                 ? 'Conflict'
