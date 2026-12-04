@@ -266,7 +266,8 @@ export const commentsRoutes: FastifyPluginAsync = async (fastify: FastifyInstanc
         const result = await commentsService.voteComment(
           request.user.id,
           id,
-          parseResult.data.vote
+          parseResult.data.vote,
+          parseResult.data.shareToken
         );
         return reply.status(200).send(result);
       } catch (err: any) {

@@ -2,6 +2,7 @@ import { ilike, or, and, isNull, desc, count, sql, eq, lte } from "drizzle-orm";
 import { db } from "../../db";
 import { redis } from "../../db/redis";
 import { cacheKeys } from "../../lib/cache/keys";
+import { isPublicLiveAlbumCondition } from "../../lib/visibility";
 import {
   songs,
   albums,
@@ -111,13 +112,13 @@ export class SearchService {
                         eq(songs.scope, "GLOBAL"),
                         eq(songs.processingStatus, "READY"),
                         or(
-                          isNull(albums.id),
-                          eq(albums.status, "PUBLISHED"),
+                          isNull(songs.albumId),
+                          isPublicLiveAlbumCondition(),
                           and(
-                            eq(albums.status, "SCHEDULED"),
-                            lte(albums.scheduledReleaseAt, sql`NOW()`)
-                          ),
-                          eq(artistProfiles.userId, _requesterId)
+                            isNull(albums.deletedAt),
+                            eq(albums.scope, "GLOBAL"),
+                            eq(artistProfiles.userId, _requesterId)
+                          )
                         )
                       ),
                       and(
@@ -129,14 +130,14 @@ export class SearchService {
                       eq(songs.scope, "GLOBAL"),
                       eq(songs.processingStatus, "READY"),
                       or(
-                        isNull(albums.id),
-                        eq(albums.status, "PUBLISHED"),
-                        and(
-                          eq(albums.status, "SCHEDULED"),
-                          lte(albums.scheduledReleaseAt, sql`NOW()`)
-                        ),
+                        isNull(songs.albumId),
+                        isPublicLiveAlbumCondition(),
                         _requesterId
-                          ? eq(artistProfiles.userId, _requesterId)
+                          ? and(
+                              isNull(albums.deletedAt),
+                              eq(albums.scope, "GLOBAL"),
+                              eq(artistProfiles.userId, _requesterId)
+                            )
                           : sql`FALSE`
                       )
                     ),
@@ -274,6 +275,15 @@ export class SearchService {
                     SELECT 1 FROM albums
                     WHERE albums.artist_id = ${artistProfiles.id}
                       AND albums.deleted_at IS NULL
+                      AND albums.scope = 'GLOBAL'
+                      AND albums.visibility = 'PUBLIC'
+                      AND (
+                        albums.status = 'PUBLISHED'
+                        OR (
+                          albums.status = 'SCHEDULED'
+                          AND albums.scheduled_release_at <= NOW()
+                        )
+                      )
                       AND (
                         albums.primary_genre ILIKE ${pattern}
                         OR albums.sub_genre ILIKE ${pattern}

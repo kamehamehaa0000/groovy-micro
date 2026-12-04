@@ -121,12 +121,13 @@ export class FollowsCacheService {
         id: artistProfiles.id,
         userId: artistProfiles.userId,
         slug: artistProfiles.slug,
+        scope: artistProfiles.scope,
       })
       .from(artistProfiles)
       .where(eq(artistProfiles.id, artistId))
       .limit(1);
 
-    if (!artist) {
+    if (!artist || artist.scope !== "GLOBAL") {
       throw new Error("Artist not found");
     }
 

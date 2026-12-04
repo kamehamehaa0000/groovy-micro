@@ -6,7 +6,7 @@ import {
   searchUsersQuerySchema,
   socialFeedQuerySchema,
 } from "./social.schemas";
-import { requireAuth } from "../auth/auth.guards";
+import { requireAuth, optionalAuth } from "../auth/auth.guards";
 
 export const socialRoutes: FastifyPluginAsync = async (fastify) => {
   const socialService = new SocialService();
@@ -181,43 +181,71 @@ export const socialRoutes: FastifyPluginAsync = async (fastify) => {
 
   /**
    * GET /users/:targetUserId/followers
-   * Public or authenticated lookup of a user's followers.
+   * Public or authenticated lookup of a user's followers (gated for private accounts).
    */
-  fastify.get("/users/:targetUserId/followers", async (request, reply) => {
-    const parseParams = userFollowParamSchema.safeParse(request.params);
-    if (!parseParams.success) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: "Invalid target user ID",
-      });
-    }
+  fastify.get(
+    "/users/:targetUserId/followers",
+    { preHandler: [optionalAuth] },
+    async (request, reply) => {
+      const parseParams = userFollowParamSchema.safeParse(request.params);
+      if (!parseParams.success) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: "Bad Request",
+          message: "Invalid target user ID",
+        });
+      }
 
-    const followers = await socialService.getFollowers(
-      parseParams.data.targetUserId
-    );
-    return reply.status(200).send({ followers });
-  });
+      try {
+        const followers = await socialService.getFollowers(
+          parseParams.data.targetUserId,
+          request.user?.id
+        );
+        return reply.status(200).send({ followers });
+      } catch (err: any) {
+        const status = err.statusCode === 404 ? 404 : err.statusCode === 403 ? 403 : 400;
+        return reply.status(status).send({
+          statusCode: status,
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : "Bad Request",
+          message: err.message,
+        });
+      }
+    }
+  );
 
   /**
    * GET /users/:targetUserId/following
-   * Public or authenticated lookup of who a user follows.
+   * Public or authenticated lookup of who a user follows (gated for private accounts).
    */
-  fastify.get("/users/:targetUserId/following", async (request, reply) => {
-    const parseParams = userFollowParamSchema.safeParse(request.params);
-    if (!parseParams.success) {
-      return reply.status(400).send({
-        statusCode: 400,
-        error: "Bad Request",
-        message: "Invalid target user ID",
-      });
-    }
+  fastify.get(
+    "/users/:targetUserId/following",
+    { preHandler: [optionalAuth] },
+    async (request, reply) => {
+      const parseParams = userFollowParamSchema.safeParse(request.params);
+      if (!parseParams.success) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: "Bad Request",
+          message: "Invalid target user ID",
+        });
+      }
 
-    const following = await socialService.getFollowing(
-      parseParams.data.targetUserId
-    );
-    return reply.status(200).send({ following });
-  });
+      try {
+        const following = await socialService.getFollowing(
+          parseParams.data.targetUserId,
+          request.user?.id
+        );
+        return reply.status(200).send({ following });
+      } catch (err: any) {
+        const status = err.statusCode === 404 ? 404 : err.statusCode === 403 ? 403 : 400;
+        return reply.status(status).send({
+          statusCode: status,
+          error: status === 404 ? "Not Found" : status === 403 ? "Forbidden" : "Bad Request",
+          message: err.message,
+        });
+      }
+    }
+  );
 
   /**
    * GET /users/search

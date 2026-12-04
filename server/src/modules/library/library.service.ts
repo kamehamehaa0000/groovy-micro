@@ -1,12 +1,14 @@
 import {
   eq,
   and,
+  or,
   desc,
   ne,
   count,
   max,
   isNull,
   inArray,
+  sql,
 } from "drizzle-orm";
 import { db } from "../../db";
 import {
@@ -22,6 +24,10 @@ import {
   songLikes,
   userLibraryPins,
 } from "../../db/schema";
+import {
+  isPublicLiveAlbumCondition,
+  isPublicLiveSongCondition,
+} from "../../lib/visibility";
 import type { PinItemInput } from "./library.schemas";
 
 /**
@@ -102,7 +108,11 @@ export class LibraryService {
         .where(
           and(
             eq(userLibraryPlaylists.userId, userId),
-            ne(playlists.ownerId, userId)
+            ne(playlists.ownerId, userId),
+            or(
+              ne(playlists.visibility, "PRIVATE"),
+              sql`EXISTS (SELECT 1 FROM playlist_collaborators pc WHERE pc.playlist_id = ${playlists.id} AND pc.user_id = ${userId})`
+            )
           )
         )
         .groupBy(
@@ -135,7 +145,19 @@ export class LibraryService {
           songs,
           and(eq(songs.albumId, albums.id), isNull(songs.deletedAt))
         )
-        .where(and(eq(albumLikes.userId, userId), isNull(albums.deletedAt)))
+        .where(
+          and(
+            eq(albumLikes.userId, userId),
+            or(
+              isPublicLiveAlbumCondition(),
+              and(
+                isNull(albums.deletedAt),
+                eq(albums.scope, "GLOBAL"),
+                eq(artistProfiles.userId, userId)
+              )
+            )
+          )
+        )
         .groupBy(
           albums.id,
           artistProfiles.stageName,
@@ -170,7 +192,20 @@ export class LibraryService {
         })
         .from(songLikes)
         .innerJoin(songs, eq(songLikes.songId, songs.id))
-        .where(and(eq(songLikes.userId, userId), isNull(songs.deletedAt))),
+        .leftJoin(albums, eq(songs.albumId, albums.id))
+        .where(
+          and(
+            eq(songLikes.userId, userId),
+            or(
+              isPublicLiveSongCondition(),
+              and(
+                isNull(songs.deletedAt),
+                eq(songs.scope, "PERSONAL"),
+                eq(songs.uploaderUserId, userId)
+              )
+            )
+          )
+        ),
 
       // 6a. Personal Collection Releases Summary
       db

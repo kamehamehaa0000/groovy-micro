@@ -8,9 +8,11 @@ import {
   songs,
   albums,
   playlists,
+  playlistCollaborators,
   artistProfiles,
 } from "../../db/schema";
 import { eq, and, isNull, sql, inArray, desc, asc, SQL } from "drizzle-orm";
+import { canAccessGlobalAlbum } from "../../lib/visibility";
 import type {
   ListCommentsQuery,
   ListRepliesQuery,
@@ -26,11 +28,15 @@ export class CommentsService {
   /**
    * Resolves the target entity, verifying its existence, creator ownership, and comments permission.
    */
-  async getTargetEntity(target: {
-    songId?: string;
-    albumId?: string;
-    playlistId?: string;
-  }): Promise<{
+  async getTargetEntity(
+    target: {
+      songId?: string;
+      albumId?: string;
+      playlistId?: string;
+    },
+    currentUserId?: string,
+    shareToken?: string
+  ): Promise<{
     exists: boolean;
     allowComments: boolean;
     ownerUserId: string;
@@ -42,15 +48,52 @@ export class CommentsService {
         .select({
           id: songs.id,
           allowComments: songs.allowComments,
+          scope: songs.scope,
+          uploaderUserId: songs.uploaderUserId,
+          albumId: songs.albumId,
+          albumScope: albums.scope,
+          albumStatus: albums.status,
+          albumVisibility: albums.visibility,
+          albumShareToken: albums.shareToken,
+          albumScheduledReleaseAt: albums.scheduledReleaseAt,
+          albumDeletedAt: albums.deletedAt,
           ownerUserId: artistProfiles.userId,
         })
         .from(songs)
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(and(eq(songs.id, target.songId), isNull(songs.deletedAt)))
         .limit(1);
 
       if (!song) return { exists: false, allowComments: false, ownerUserId: "", targetType: "SONG", targetId: target.songId };
-      return { exists: true, allowComments: song.allowComments, ownerUserId: song.ownerUserId ?? "", targetType: "SONG", targetId: song.id };
+
+      if (song.scope === "PERSONAL") {
+        if (!currentUserId || song.uploaderUserId !== currentUserId) {
+          return { exists: false, allowComments: false, ownerUserId: "", targetType: "SONG", targetId: target.songId };
+        }
+      } else if (
+        song.albumId &&
+        !canAccessGlobalAlbum({
+          status: song.albumStatus ?? "DRAFT",
+          visibility: song.albumVisibility ?? "PRIVATE",
+          shareToken: song.albumShareToken,
+          deletedAt: song.albumDeletedAt,
+          scheduledReleaseAt: song.albumScheduledReleaseAt,
+          isOwner: Boolean(currentUserId && song.ownerUserId === currentUserId),
+          providedShareToken: shareToken,
+          allowScheduledPreview: true,
+        })
+      ) {
+        return { exists: false, allowComments: false, ownerUserId: "", targetType: "SONG", targetId: target.songId };
+      }
+
+      return {
+        exists: true,
+        allowComments: song.allowComments,
+        ownerUserId: song.ownerUserId ?? song.uploaderUserId ?? "",
+        targetType: "SONG",
+        targetId: song.id,
+      };
     }
 
     if (target.albumId) {
@@ -58,6 +101,13 @@ export class CommentsService {
         .select({
           id: albums.id,
           allowComments: albums.allowComments,
+          scope: albums.scope,
+          uploaderUserId: albums.uploaderUserId,
+          status: albums.status,
+          visibility: albums.visibility,
+          shareToken: albums.shareToken,
+          scheduledReleaseAt: albums.scheduledReleaseAt,
+          deletedAt: albums.deletedAt,
           ownerUserId: artistProfiles.userId,
         })
         .from(albums)
@@ -66,7 +116,33 @@ export class CommentsService {
         .limit(1);
 
       if (!album) return { exists: false, allowComments: false, ownerUserId: "", targetType: "ALBUM", targetId: target.albumId };
-      return { exists: true, allowComments: album.allowComments, ownerUserId: album.ownerUserId ?? "", targetType: "ALBUM", targetId: album.id };
+
+      if (album.scope === "PERSONAL") {
+        if (!currentUserId || album.uploaderUserId !== currentUserId) {
+          return { exists: false, allowComments: false, ownerUserId: "", targetType: "ALBUM", targetId: target.albumId };
+        }
+      } else if (
+        !canAccessGlobalAlbum({
+          status: album.status,
+          visibility: album.visibility,
+          shareToken: album.shareToken,
+          deletedAt: album.deletedAt,
+          scheduledReleaseAt: album.scheduledReleaseAt,
+          isOwner: Boolean(currentUserId && album.ownerUserId === currentUserId),
+          providedShareToken: shareToken,
+          allowScheduledPreview: true,
+        })
+      ) {
+        return { exists: false, allowComments: false, ownerUserId: "", targetType: "ALBUM", targetId: target.albumId };
+      }
+
+      return {
+        exists: true,
+        allowComments: album.allowComments,
+        ownerUserId: album.ownerUserId ?? album.uploaderUserId ?? "",
+        targetType: "ALBUM",
+        targetId: album.id,
+      };
     }
 
     if (target.playlistId) {
@@ -75,12 +151,45 @@ export class CommentsService {
           id: playlists.id,
           allowComments: playlists.allowComments,
           ownerUserId: playlists.ownerId,
+          visibility: playlists.visibility,
+          shareToken: playlists.shareToken,
+          isCollaborative: playlists.isCollaborative,
         })
         .from(playlists)
         .where(eq(playlists.id, target.playlistId))
         .limit(1);
 
       if (!playlist) return { exists: false, allowComments: false, ownerUserId: "", targetType: "PLAYLIST", targetId: target.playlistId };
+
+      const isOwner = Boolean(currentUserId && playlist.ownerUserId === currentUserId);
+      let isCollaborator = false;
+      if (!isOwner && currentUserId && playlist.isCollaborative) {
+        const [collab] = await db
+          .select({ userId: playlistCollaborators.userId })
+          .from(playlistCollaborators)
+          .where(
+            and(
+              eq(playlistCollaborators.playlistId, playlist.id),
+              eq(playlistCollaborators.userId, currentUserId)
+            )
+          )
+          .limit(1);
+        isCollaborator = !!collab;
+      }
+
+      if (playlist.visibility === "PRIVATE" && !isOwner && !isCollaborator) {
+        return { exists: false, allowComments: false, ownerUserId: "", targetType: "PLAYLIST", targetId: target.playlistId };
+      }
+
+      if (
+        playlist.visibility === "UNLISTED" &&
+        !isOwner &&
+        !isCollaborator &&
+        (!shareToken || !playlist.shareToken || shareToken !== playlist.shareToken)
+      ) {
+        return { exists: false, allowComments: false, ownerUserId: "", targetType: "PLAYLIST", targetId: target.playlistId };
+      }
+
       return { exists: true, allowComments: playlist.allowComments, ownerUserId: playlist.ownerUserId, targetType: "PLAYLIST", targetId: playlist.id };
     }
 
@@ -159,10 +268,14 @@ export class CommentsService {
     totalPages?: number;
     allowComments: boolean;
   }> {
-    const { songId, albumId, playlistId, sort, page, limit } = query;
+    const { songId, albumId, playlistId, shareToken, sort, page, limit } = query;
     const offset = (page - 1) * limit;
 
-    const targetInfo = await this.getTargetEntity({ songId, albumId, playlistId });
+    const targetInfo = await this.getTargetEntity(
+      { songId, albumId, playlistId },
+      currentUserId,
+      shareToken
+    );
     if (!targetInfo.exists) {
       throw new Error("Target entity not found");
     }
@@ -407,11 +520,18 @@ export class CommentsService {
 
     if (!parent) throw new Error("Parent comment not found");
 
-    const targetInfo = await this.getTargetEntity({
-      songId: parent.songId ?? undefined,
-      albumId: parent.albumId ?? undefined,
-      playlistId: parent.playlistId ?? undefined,
-    });
+    const targetInfo = await this.getTargetEntity(
+      {
+        songId: parent.songId ?? undefined,
+        albumId: parent.albumId ?? undefined,
+        playlistId: parent.playlistId ?? undefined,
+      },
+      currentUserId,
+      query.shareToken
+    );
+    if (!targetInfo.exists) {
+      throw new Error("Target entity not found");
+    }
 
     const whereClause = and(
       eq(comments.parentId, commentId),
@@ -507,11 +627,15 @@ export class CommentsService {
     userId: string,
     input: CreateCommentInput
   ): Promise<EnrichedComment> {
-    const targetInfo = await this.getTargetEntity({
-      songId: input.songId,
-      albumId: input.albumId,
-      playlistId: input.playlistId,
-    });
+    const targetInfo = await this.getTargetEntity(
+      {
+        songId: input.songId,
+        albumId: input.albumId,
+        playlistId: input.playlistId,
+      },
+      userId,
+      input.shareToken
+    );
 
     if (!targetInfo.exists) {
       throw new Error("Target entity not found");
@@ -754,11 +878,14 @@ export class CommentsService {
 
     if (!existing) throw new Error("Comment not found");
 
-    const targetInfo = await this.getTargetEntity({
-      songId: existing.songId ?? undefined,
-      albumId: existing.albumId ?? undefined,
-      playlistId: existing.playlistId ?? undefined,
-    });
+    const targetInfo = await this.getTargetEntity(
+      {
+        songId: existing.songId ?? undefined,
+        albumId: existing.albumId ?? undefined,
+        playlistId: existing.playlistId ?? undefined,
+      },
+      userId
+    );
 
     const isAuthor = existing.userId === userId;
     const isOwner = targetInfo.ownerUserId === userId;
@@ -804,7 +931,8 @@ export class CommentsService {
   async voteComment(
     userId: string,
     commentId: string,
-    vote: number
+    vote: number,
+    shareToken?: string
   ): Promise<{
     commentId: string;
     userVote: 1 | -1 | null;
@@ -813,13 +941,32 @@ export class CommentsService {
     dislikesCount: number;
   }> {
     const [comment] = await db
-      .select({ id: comments.id, deletedAt: comments.deletedAt })
+      .select({
+        id: comments.id,
+        deletedAt: comments.deletedAt,
+        songId: comments.songId,
+        albumId: comments.albumId,
+        playlistId: comments.playlistId,
+      })
       .from(comments)
       .where(eq(comments.id, commentId))
       .limit(1);
 
     if (!comment) throw new Error("Comment not found");
     if (comment.deletedAt) throw new Error("Cannot vote on a deleted comment");
+
+    const targetInfo = await this.getTargetEntity(
+      {
+        songId: comment.songId ?? undefined,
+        albumId: comment.albumId ?? undefined,
+        playlistId: comment.playlistId ?? undefined,
+      },
+      userId,
+      shareToken
+    );
+    if (!targetInfo.exists) {
+      throw new Error("Target entity not found");
+    }
 
     const targetVote = vote === 1 ? 1 : vote === -1 ? -1 : 0;
 
@@ -953,11 +1100,14 @@ export class CommentsService {
     if (!comment) throw new Error("Comment not found");
     if (comment.parentId) throw new Error("Only top-level comments can be pinned");
 
-    const targetInfo = await this.getTargetEntity({
-      songId: comment.songId ?? undefined,
-      albumId: comment.albumId ?? undefined,
-      playlistId: comment.playlistId ?? undefined,
-    });
+    const targetInfo = await this.getTargetEntity(
+      {
+        songId: comment.songId ?? undefined,
+        albumId: comment.albumId ?? undefined,
+        playlistId: comment.playlistId ?? undefined,
+      },
+      userId
+    );
 
     if (targetInfo.ownerUserId !== userId) {
       throw new Error("Only the creator of this release/playlist can pin comments");

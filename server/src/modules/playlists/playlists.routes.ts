@@ -375,11 +375,21 @@ export const playlistsRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [requireAuth] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
+      const query = request.query as { shareToken?: string } | undefined;
+      const body = request.body as { shareToken?: string } | undefined;
+      const shareToken = query?.shareToken || body?.shareToken;
       try {
-        const res = await playlistsService.savePlaylist(request.user.id, id);
+        const res = await playlistsService.savePlaylist(request.user.id, id, shareToken);
         return reply.status(200).send(res);
       } catch (err: any) {
-        return reply.status(400).send({ statusCode: 400, error: "Bad Request", message: err.message });
+        const msg = err.message || "Failed to save playlist";
+        if (msg === "Playlist not found") {
+          return reply.status(404).send({ statusCode: 404, error: "Not Found", message: msg });
+        }
+        if (msg.includes("private") || msg.includes("share link token")) {
+          return reply.status(403).send({ statusCode: 403, error: "Forbidden", message: msg });
+        }
+        return reply.status(400).send({ statusCode: 400, error: "Bad Request", message: msg });
       }
     }
   );
@@ -501,8 +511,14 @@ export const playlistsRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [requireAuth] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
+      const { shareToken, collabToken } = (request.query as { shareToken?: string; collabToken?: string }) || {};
       try {
-        const collaborators = await playlistsService.listCollaborators(request.user.id, id);
+        const collaborators = await playlistsService.listCollaborators(
+          request.user.id,
+          id,
+          shareToken,
+          collabToken
+        );
         return reply.status(200).send({ collaborators });
       } catch (err: any) {
         return reply.status(403).send({ statusCode: 403, error: "Forbidden", message: err.message });

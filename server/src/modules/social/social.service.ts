@@ -1,4 +1,4 @@
-import { and, eq, or, ilike, ne, desc, asc, inArray, lt } from "drizzle-orm";
+import { and, eq, or, ilike, ne, desc, asc, inArray, lt, isNull } from "drizzle-orm";
 import { db } from "../../db";
 import { redis } from "../../db/redis";
 import {
@@ -13,6 +13,7 @@ import {
   songLikes,
 } from "../../db/schema";
 import { cacheKeys } from "../../lib/cache/keys";
+import { isPublicLiveSongCondition } from "../../lib/visibility";
 import type {
   RelationshipStatus,
   SocialFeedQuery,
@@ -471,10 +472,55 @@ export class SocialService {
     return friendIds;
   }
 
+  private async assertCanViewSocialGraph(
+    targetUserId: string,
+    viewerUserId?: string
+  ): Promise<void> {
+    const [target] = await db
+      .select({
+        id: users.id,
+        isActive: users.isActive,
+        isPrivateAccount: users.isPrivateAccount,
+      })
+      .from(users)
+      .where(eq(users.id, targetUserId))
+      .limit(1);
+
+    if (!target || !target.isActive) {
+      throw Object.assign(new Error("User not found"), { statusCode: 404 });
+    }
+
+    if (!target.isPrivateAccount || viewerUserId === targetUserId) {
+      return;
+    }
+
+    if (viewerUserId) {
+      const [follow] = await db
+        .select({ followerId: userFollows.followerId })
+        .from(userFollows)
+        .where(
+          and(
+            eq(userFollows.followerId, viewerUserId),
+            eq(userFollows.followingId, targetUserId),
+            eq(userFollows.status, "ACCEPTED")
+          )
+        )
+        .limit(1);
+      if (follow) {
+        return;
+      }
+    }
+
+    throw Object.assign(new Error("This account's follower graph is private"), {
+      statusCode: 403,
+    });
+  }
+
   /**
    * Retrieves users who follow the target user (with ACCEPTED status).
    */
-  async getFollowers(targetUserId: string) {
+  async getFollowers(targetUserId: string, viewerUserId?: string) {
+    await this.assertCanViewSocialGraph(targetUserId, viewerUserId);
     return await db
       .select({
         id: users.id,
@@ -496,7 +542,8 @@ export class SocialService {
   /**
    * Retrieves users followed by the target user (with ACCEPTED status).
    */
-  async getFollowing(targetUserId: string) {
+  async getFollowing(targetUserId: string, viewerUserId?: string) {
+    await this.assertCanViewSocialGraph(targetUserId, viewerUserId);
     return await db
       .select({
         id: users.id,
@@ -691,6 +738,8 @@ export class SocialService {
       if (!includeReleases) return [];
 
       const conditions = [
+        isNull(albums.deletedAt),
+        eq(albums.scope, "GLOBAL"),
         eq(albums.status, "PUBLISHED"),
         eq(albums.visibility, "PUBLIC"),
         inArray(albums.artistId, followedArtistIds),
@@ -844,7 +893,10 @@ export class SocialService {
     const loadLikedSongs = async (): Promise<FeedItem[]> => {
       if (!includeFriendActivity) return [];
 
-      const conditions = [inArray(songLikes.userId, followedUserIds)];
+      const conditions = [
+        inArray(songLikes.userId, followedUserIds),
+        isPublicLiveSongCondition(),
+      ];
       if (cursorDate) {
         conditions.push(lt(songLikes.createdAt, cursorDate));
       }
@@ -866,6 +918,7 @@ export class SocialService {
         .from(songLikes)
         .innerJoin(songs, eq(songLikes.songId, songs.id))
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .innerJoin(users, eq(songLikes.userId, users.id))
         .where(and(...conditions))
         .orderBy(desc(songLikes.createdAt))

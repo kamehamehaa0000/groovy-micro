@@ -353,8 +353,7 @@ async function runLibraryTests() {
       .values({
         stageName: "Pin Test Artist",
         slug: `pin-artist-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        scope: "PERSONAL",
-        ownerUserId: user.id,
+        scope: "GLOBAL",
       })
       .returning();
     await followsCacheService.followArtist(user.id, pinArtist.id);

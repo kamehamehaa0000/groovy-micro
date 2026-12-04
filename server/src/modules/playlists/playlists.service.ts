@@ -14,6 +14,7 @@ import {
   type Playlist,
 } from "../../db/schema";
 import { playlistsCacheService, likesCacheService, cacheKeys, cacheManager, EMPTY_SENTINEL } from "../../lib/cache";
+import { isSongAddableToPlaylist } from "../../lib/visibility";
 import { removePinsForItem } from "../../lib/library-pins";
 import type {
   CreatePlaylistInput,
@@ -283,8 +284,11 @@ export class PlaylistsService {
             albumId: albums.id,
             albumTitle: albums.title,
             albumCoverUrl: albums.coverImageUrl,
+            albumScope: albums.scope,
             albumStatus: albums.status,
+            albumVisibility: albums.visibility,
             albumScheduledReleaseAt: albums.scheduledReleaseAt,
+            albumDeletedAt: albums.deletedAt,
             artistId: artistProfiles.id,
             artistUserId: artistProfiles.userId,
             artistStageName: artistProfiles.stageName,
@@ -343,9 +347,25 @@ export class PlaylistsService {
       }
     }
 
-    // Construct enriched tracklist with release status gating
+    // Construct enriched tracklist with release status & visibility gating
     const now = Date.now();
-    const tracks: EnrichedPlaylistTrack[] = trackRows.map((row: any) => {
+    const visibleTrackRows = trackRows.filter((row: any) => {
+      if (row.scope === "PERSONAL") {
+        return !!(currentUserId && row.uploaderUserId === currentUserId);
+      }
+      const isArtistOwner = !!(currentUserId && row.artistUserId === currentUserId);
+      if (row.albumId && !isArtistOwner) {
+        if (row.albumDeletedAt || row.albumScope !== "GLOBAL") {
+          return false;
+        }
+        if (row.albumStatus === "DRAFT" || row.albumVisibility === "PRIVATE") {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const tracks: EnrichedPlaylistTrack[] = visibleTrackRows.map((row: any) => {
       const isArtistOwner = !!(currentUserId && row.artistUserId === currentUserId);
       const isPersonalOwner = !!(currentUserId && row.uploaderUserId === currentUserId);
 
@@ -866,14 +886,17 @@ export class PlaylistsService {
       throw new Error("You do not have permission to add tracks to this playlist");
     }
 
-    // Verify songs exist and are eligible to be added (released or owned by the adding artist)
+    // Verify songs exist and are eligible to be added
     const validSongs = await db
       .select({
         id: songs.id,
         scope: songs.scope,
         uploaderUserId: songs.uploaderUserId,
         albumId: songs.albumId,
+        albumScope: albums.scope,
         albumStatus: albums.status,
+        albumVisibility: albums.visibility,
+        albumDeletedAt: albums.deletedAt,
         albumScheduledReleaseAt: albums.scheduledReleaseAt,
         artistUserId: artistProfiles.userId,
       })
@@ -891,8 +914,15 @@ export class PlaylistsService {
           s.uploaderUserId === userId
         );
       }
-      // Any global catalog song (published or upcoming scheduled) can be added to playlists
-      return true;
+      return isSongAddableToPlaylist({
+        scope: s.scope,
+        albumId: s.albumId,
+        albumScope: s.albumScope,
+        albumStatus: s.albumStatus,
+        albumVisibility: s.albumVisibility,
+        albumDeletedAt: s.albumDeletedAt,
+        isArtistOwner: s.artistUserId === userId,
+      });
     });
 
     const validSongIdSet = new Set(addableSongs.map((s) => s.id));
@@ -1223,9 +1253,10 @@ export class PlaylistsService {
 
   async savePlaylist(
     userId: string,
-    playlistId: string
+    playlistId: string,
+    shareToken?: string
   ): Promise<{ saved: boolean; savesCount: number }> {
-    return await playlistsCacheService.savePlaylist(userId, playlistId);
+    return await playlistsCacheService.savePlaylist(userId, playlistId, shareToken);
   }
 
   async unsavePlaylist(
@@ -1411,7 +1442,9 @@ export class PlaylistsService {
 
   async listCollaborators(
     userId: string,
-    playlistId: string
+    playlistId: string,
+    shareToken?: string,
+    collabToken?: string
   ): Promise<Array<{ userId: string; displayName: string; avatarUrl: string | null; joinedAt: Date; user: { id: string; displayName: string; avatarUrl: string | null } }>> {
     const [playlist] = await db
       .select()
@@ -1437,8 +1470,21 @@ export class PlaylistsService {
       isCollaborator = !!collab;
     }
 
-    if (!isOwner && !isCollaborator && playlist.visibility === "PRIVATE") {
-      throw new Error("Permission denied");
+    const hasValidShareToken = !!(shareToken && playlist.shareToken && shareToken === playlist.shareToken);
+    const hasValidCollabToken = !!(
+      playlist.isCollaborative &&
+      collabToken &&
+      playlist.collaborationToken &&
+      collabToken === playlist.collaborationToken
+    );
+
+    if (!isOwner && !isCollaborator) {
+      if (playlist.visibility === "PRIVATE" && !hasValidCollabToken) {
+        throw new Error("Permission denied");
+      }
+      if (playlist.visibility === "UNLISTED" && !hasValidShareToken && !hasValidCollabToken) {
+        throw new Error("Permission denied");
+      }
     }
 
     return await this.listCollaboratorsInternal(playlistId);

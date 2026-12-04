@@ -15,6 +15,7 @@ export const listCommentsQuerySchema = z
     songId: z.string().uuid("Invalid song UUID").optional(),
     albumId: z.string().uuid("Invalid album UUID").optional(),
     playlistId: z.string().uuid("Invalid playlist UUID").optional(),
+    shareToken: z.string().min(1).max(128).optional(),
     sort: commentSortEnumSchema.default("top"),
     page: z.coerce.number().int().positive().default(1),
     limit: z.coerce.number().int().positive().max(100).default(20),
@@ -32,6 +33,7 @@ export const listCommentsQuerySchema = z
 export type ListCommentsQuery = z.infer<typeof listCommentsQuerySchema>;
 
 export const listRepliesQuerySchema = z.object({
+  shareToken: z.string().min(1).max(128).optional(),
   page: z.coerce.number().int().positive().default(1),
   limit: z.coerce.number().int().positive().max(100).default(20),
 });
@@ -48,6 +50,7 @@ export const createCommentSchema = z
     songId: z.string().uuid("Invalid song UUID").optional(),
     albumId: z.string().uuid("Invalid album UUID").optional(),
     playlistId: z.string().uuid("Invalid playlist UUID").optional(),
+    shareToken: z.string().min(1).max(128).optional(),
     parentId: z.string().uuid("Invalid parent comment UUID").optional(),
     replyToUserId: z.string().uuid("Invalid reply-to user UUID").optional(),
     timestampSeconds: z.coerce.number().int().nonnegative().optional(),
@@ -76,6 +79,7 @@ export type UpdateCommentInput = z.infer<typeof updateCommentSchema>;
 
 export const voteCommentSchema = z.object({
   vote: z.coerce.number().pipe(z.union([z.literal(1), z.literal(-1), z.literal(0)])),
+  shareToken: z.string().min(1).max(128).optional(),
 });
 
 export type VoteCommentInput = z.infer<typeof voteCommentSchema>;

@@ -1,7 +1,7 @@
 import { eq, and, sql, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import { redis } from "../../db/redis";
-import { playlists, userLibraryPlaylists, playlistSongs } from "../../db/schema";
+import { playlists, playlistCollaborators, userLibraryPlaylists, playlistSongs } from "../../db/schema";
 import { cacheKeys } from "./keys";
 import { cacheManager } from "./cache-manager";
 import { removePinForUser } from "../library-pins";
@@ -117,16 +117,49 @@ export class PlaylistsCacheService {
    */
   async savePlaylist(
     userId: string,
-    playlistId: string
+    playlistId: string,
+    shareToken?: string
   ): Promise<{ saved: boolean; savesCount: number }> {
     const [playlist] = await db
-      .select({ id: playlists.id, visibility: playlists.visibility, ownerId: playlists.ownerId })
+      .select({
+        id: playlists.id,
+        visibility: playlists.visibility,
+        ownerId: playlists.ownerId,
+        shareToken: playlists.shareToken,
+        isCollaborative: playlists.isCollaborative,
+      })
       .from(playlists)
       .where(eq(playlists.id, playlistId))
       .limit(1);
 
     if (!playlist) {
       throw new Error("Playlist not found");
+    }
+
+    const isOwner = playlist.ownerId === userId;
+    let isCollaborator = false;
+    if (!isOwner && playlist.isCollaborative) {
+      const [collab] = await db
+        .select({ userId: playlistCollaborators.userId })
+        .from(playlistCollaborators)
+        .where(
+          and(
+            eq(playlistCollaborators.playlistId, playlistId),
+            eq(playlistCollaborators.userId, userId)
+          )
+        )
+        .limit(1);
+      isCollaborator = !!collab;
+    }
+
+    if (playlist.visibility === "PRIVATE" && !isOwner && !isCollaborator) {
+      throw new Error("This playlist is private");
+    }
+
+    if (playlist.visibility === "UNLISTED" && !isOwner && !isCollaborator) {
+      if (!shareToken || !playlist.shareToken || shareToken !== playlist.shareToken) {
+        throw new Error("Invalid or missing share link token for unlisted playlist");
+      }
     }
 
     // Insert library save and increment savesCount atomically. Only a newly

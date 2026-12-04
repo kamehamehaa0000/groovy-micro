@@ -34,6 +34,7 @@ import {
   executePublishRelease,
 } from "./catalog.queue";
 import { enqueueTranscodeJob } from "../../lib/queue/transcode.queue";
+import { canAccessGlobalAlbum, isPublicLiveSongCondition } from "../../lib/visibility";
 import type {
   CreateAlbumInput,
   UpdateAlbumInput,
@@ -695,17 +696,20 @@ export class CatalogService {
         publicAlbum.scheduledReleaseAt &&
         new Date(publicAlbum.scheduledReleaseAt).getTime() <= Date.now());
 
-    // Check visibility permissions
-    if (!isOwner) {
-      if (publicAlbum.visibility === "PRIVATE") {
-        return null;
-      }
-      if (
-        publicAlbum.visibility === "UNLISTED" &&
-        (!shareToken || shareToken !== publicAlbum.shareToken)
-      ) {
-        return null;
-      }
+    // Check visibility & draft permissions (block DRAFT, PRIVATE, and UNLISTED without valid shareToken)
+    if (
+      publicAlbum.scope === "GLOBAL" &&
+      !canAccessGlobalAlbum({
+        status: publicAlbum.status,
+        visibility: publicAlbum.visibility,
+        shareToken: publicAlbum.shareToken,
+        scheduledReleaseAt: publicAlbum.scheduledReleaseAt,
+        isOwner,
+        providedShareToken: shareToken,
+        allowScheduledPreview: true,
+      })
+    ) {
+      return null;
     }
 
     const isUpcoming = publicAlbum.scope === "PERSONAL" ? false : !isLive && !isArtistOwner;
@@ -1327,7 +1331,7 @@ export class CatalogService {
   /**
    * Retrieves single song by ID, with credits and album context.
    */
-  async getSongById(songId: string, currentUserId?: string) {
+  async getSongById(songId: string, currentUserId?: string, shareToken?: string) {
     const publicSong = await cacheManager.getOrSet(
       cacheKeys.catalog.song(songId),
       async () => {
@@ -1373,6 +1377,7 @@ export class CatalogService {
             albumVisibility: albums.visibility,
             albumScheduledReleaseAt: albums.scheduledReleaseAt,
             albumShareToken: albums.shareToken,
+            albumDeletedAt: albums.deletedAt,
           })
           .from(songs)
           .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
@@ -1449,6 +1454,24 @@ export class CatalogService {
 
     // Personal songs are invisible and non-streamable to non-owners outside of a shared active Jam session
     if (publicSong.scope === "PERSONAL" && !isUploaderOwner && !isJamAuthorized) {
+      return null;
+    }
+
+    // Global songs belonging to an album inherit the album's draft/private/unlisted access control
+    if (
+      publicSong.scope === "GLOBAL" &&
+      publicSong.albumId &&
+      !canAccessGlobalAlbum({
+        status: publicSong.albumStatus ?? "DRAFT",
+        visibility: publicSong.albumVisibility ?? "PRIVATE",
+        shareToken: publicSong.albumShareToken,
+        deletedAt: publicSong.albumDeletedAt,
+        scheduledReleaseAt: publicSong.albumScheduledReleaseAt,
+        isOwner: isArtistOwner,
+        providedShareToken: shareToken,
+        allowScheduledPreview: true,
+      })
+    ) {
       return null;
     }
 
@@ -2239,7 +2262,7 @@ export class CatalogService {
     const limit = query.limit;
     const offset = (page - 1) * limit;
 
-    const conditions = [isNull(songs.deletedAt), eq(songs.scope, "GLOBAL")];
+    const conditions = [isPublicLiveSongCondition()];
 
     if (query.genre) {
       conditions.push(ilike(songs.genre, `%${query.genre}%`));
@@ -2278,6 +2301,7 @@ export class CatalogService {
       .select({ total: count() })
       .from(songs)
       .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(whereClause);
 
     const total = totalRes?.total ?? 0;
@@ -2500,19 +2524,9 @@ export class CatalogService {
       .from(songs)
       .leftJoin(albums, eq(songs.albumId, albums.id))
       .where(
-        and(
-          eq(songs.artistId, artist.id),
-          isNull(songs.deletedAt),
-          or(
-            isNull(albums.id),
-            eq(albums.status, "PUBLISHED"),
-            and(
-              eq(albums.status, "SCHEDULED"),
-              lte(albums.scheduledReleaseAt, sql`NOW()`)
-            ),
-            sql`${isSelf} = true`
-          )
-        )
+        isSelf
+          ? and(eq(songs.artistId, artist.id), isNull(songs.deletedAt))
+          : and(eq(songs.artistId, artist.id), isPublicLiveSongCondition())
       )
       .orderBy(desc(songs.playsCount))
       .limit(10);
@@ -2543,25 +2557,21 @@ export class CatalogService {
         and(
           eq(songCredits.artistId, artist.id),
           sql`${songCredits.role} != 'PRIMARY'`,
-          isNull(songs.deletedAt),
-          or(
-            isNull(albums.id),
-            eq(albums.status, "PUBLISHED"),
-            and(
-              eq(albums.status, "SCHEDULED"),
-              lte(albums.scheduledReleaseAt, sql`NOW()`)
-            ),
-            sql`${isSelf} = true`
-          ),
           currentUserId
             ? or(
-                eq(songs.scope, "GLOBAL"),
+                isPublicLiveSongCondition(),
                 and(
+                  isNull(songs.deletedAt),
+                  eq(songs.scope, "GLOBAL"),
+                  eq(artistProfiles.userId, currentUserId)
+                ),
+                and(
+                  isNull(songs.deletedAt),
                   eq(songs.scope, "PERSONAL"),
                   eq(songs.uploaderUserId, currentUserId)
                 )
               )
-            : eq(songs.scope, "GLOBAL")
+            : isPublicLiveSongCondition()
         )
       )
       .limit(20);

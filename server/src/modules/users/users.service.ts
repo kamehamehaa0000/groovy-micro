@@ -27,6 +27,7 @@ import type {
   UserRole,
 } from '../auth/auth.schemas'
 import { cacheKeys, cacheManager } from '../../lib/cache'
+import { isPublicLiveSongCondition } from '../../lib/visibility'
 import { SocialService } from '../social/social.service'
 import type { RelationshipStatus } from '../social/social.schemas'
 import type {
@@ -580,16 +581,17 @@ export class UsersService {
         )
         .orderBy(desc(releasePresaves.createdAt)),
 
-      // 5. Liked songs total count
+      // 5. Liked songs total count (public live global tracks only)
       db
         .select({ count: count() })
         .from(songLikes)
         .innerJoin(songs, eq(songLikes.songId, songs.id))
+        .leftJoin(albums, eq(songs.albumId, albums.id))
         .where(
-          and(eq(songLikes.userId, targetUserId), isNull(songs.deletedAt)),
+          and(eq(songLikes.userId, targetUserId), isPublicLiveSongCondition()),
         ),
 
-      // 6. Recent Liked Songs (top 30)
+      // 6. Recent Liked Songs (top 30, public live global tracks only)
       db
         .select({
           id: songs.id,
@@ -610,7 +612,9 @@ export class UsersService {
         .innerJoin(songs, eq(songLikes.songId, songs.id))
         .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
         .leftJoin(albums, eq(songs.albumId, albums.id))
-        .where(and(eq(songLikes.userId, targetUserId), isNull(songs.deletedAt)))
+        .where(
+          and(eq(songLikes.userId, targetUserId), isPublicLiveSongCondition()),
+        )
         .orderBy(desc(songLikes.createdAt))
         .limit(30),
     ])

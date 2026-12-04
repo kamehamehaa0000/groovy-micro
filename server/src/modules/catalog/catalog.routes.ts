@@ -437,7 +437,8 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [optionalAuth] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const song = await catalogService.getSongById(id, request.user?.id);
+      const query = request.query as { quality?: string; redirect?: string; shareToken?: string } | undefined;
+      const song = await catalogService.getSongById(id, request.user?.id, query?.shareToken);
 
       if (!song) {
         return reply.status(404).send({
@@ -456,7 +457,6 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       // Dynamic Entitlements Quality & Bitrate Gate (cached Redis lookup)
-      const query = request.query as { quality?: string; redirect?: string } | undefined;
       const requestedQuality = query?.quality?.toLowerCase();
       const wantsLossless =
         requestedQuality === "lossless" || requestedQuality === "flac";
@@ -559,7 +559,8 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [optionalAuth] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const song = await catalogService.getSongById(id, request.user?.id);
+      const query = request.query as { quality?: string; redirect?: string; shareToken?: string } | undefined;
+      const song = await catalogService.getSongById(id, request.user?.id, query?.shareToken);
 
       if (!song) {
         return reply.status(404).send({
