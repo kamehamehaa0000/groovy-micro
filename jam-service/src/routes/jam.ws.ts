@@ -1,43 +1,67 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { WebSocket } from "ws";
+import { clientMessageSchema } from "../schemas";
 import { authenticateToken } from "../services/auth.service";
 import { pubsub } from "../services/pubsub.service";
 import { roomService } from "../services/room.service";
-import type {
-  AuthenticatedUser,
-  ClientMessage,
-  PlayerTrack,
-  RoomPrivacy,
-  ServerMessage,
-} from "../types";
+import type { AuthenticatedUser, ServerMessage } from "../types";
 
-// Pending disconnect timers for host grace period: roomCode -> NodeJS.Timeout
+// Pending disconnect timers for host grace period: roomCode -> Timeout
 const hostDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+export function clearAllHostDisconnectTimers(): void {
+  for (const timer of hostDisconnectTimers.values()) {
+    clearTimeout(timer);
+  }
+  hostDisconnectTimers.clear();
+}
+
+const ERROR_MESSAGES: Record<string, string> = {
+  ENTITLEMENT_REQUIRED: "A Premium plan is required to host a Live Jam session.",
+  ROOM_FULL: "This Live Jam room has reached its maximum participant limit.",
+  FRIENDS_ONLY_ROOM: "Only mutual friends of the host can join this Live Jam.",
+  RATE_LIMITED: "Too many failed join attempts. Please wait a minute and try again.",
+  ROOM_NOT_FOUND: "Live Jam room not found or has ended.",
+  NOT_ROOM_HOST: "Only the room host can perform this action.",
+  GUEST_QUEUE_DISABLED: "The host has disabled guest queue additions.",
+  QUEUE_FULL: "The Jam queue has reached its maximum capacity.",
+  NOT_PERMITTED_TO_REMOVE_TRACK: "You can only remove tracks that you added.",
+  TARGET_MEMBER_NOT_IN_ROOM: "That listener is not in this Jam room.",
+};
+
 export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void> {
-  // Initialize PubSub service subscriber connection
   await pubsub.initialize();
 
   fastify.get(
     "/jam/ws",
     { websocket: true },
     async (socket: WebSocket, req: FastifyRequest) => {
+      const connId = randomUUID();
       let user: AuthenticatedUser | null = null;
       let currentRoomCode: string | null = null;
       let pubsubHandler: ((msg: ServerMessage) => void) | null = null;
+      let lastTouchAt = 0;
 
-      // Safe message sender
       const send = (msg: ServerMessage) => {
         if (socket.readyState === socket.OPEN) {
           socket.send(JSON.stringify(msg));
         }
       };
 
-      const sendError = (code: string, message: string) => {
-        send({ type: "ERROR", code, message });
+      const sendError = (code: string, fallbackMessage?: string) => {
+        send({
+          type: "ERROR",
+          code,
+          message: ERROR_MESSAGES[code] || fallbackMessage || "Request failed",
+        });
       };
 
-      // Handle Pub/Sub message relay to this specific client
+      const closeUnauthorized = (reason = "Unauthorized") => {
+        sendError("UNAUTHORIZED", reason);
+        socket.close(4401, reason);
+      };
+
       const setupPubSub = async (roomCode: string) => {
         if (pubsubHandler && currentRoomCode) {
           await pubsub.unsubscribe(currentRoomCode, pubsubHandler);
@@ -50,7 +74,81 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
         await pubsub.subscribe(roomCode, pubsubHandler);
       };
 
-      // 1. Check Handshake Query Parameters (?token=...&roomCode=...)
+      const leaveCurrentRoomExplicitly = async () => {
+        if (!user || !currentRoomCode) return;
+        const codeToLeave = currentRoomCode;
+        currentRoomCode = null;
+
+        if (pubsubHandler) {
+          await pubsub.unsubscribe(codeToLeave, pubsubHandler);
+          pubsubHandler = null;
+        }
+
+        const pendingTimer = hostDisconnectTimers.get(codeToLeave);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          hostDisconnectTimers.delete(codeToLeave);
+        }
+
+        const left = await roomService.leaveRoom(codeToLeave, user.id);
+
+        if (left.isRoomClosed) {
+          await pubsub.publish(codeToLeave, {
+            type: "ROOM_CLOSED",
+            reason: "Host left and no members remain",
+          });
+        } else {
+          await pubsub.publish(codeToLeave, {
+            type: "MEMBER_LEFT",
+            userId: user.id,
+            newHostId: left.newHost?.userId,
+          });
+
+          if (left.newHost) {
+            await pubsub.publish(codeToLeave, {
+              type: "HOST_TRANSFER",
+              newHostId: left.newHost.userId,
+              newHostName: left.newHost.displayName,
+            });
+          }
+        }
+      };
+
+      const joinRoomWithCleanup = async (rawCode: string) => {
+        if (!user) return;
+        const code = rawCode.toUpperCase().trim();
+
+        if (currentRoomCode && currentRoomCode !== code) {
+          await leaveCurrentRoomExplicitly();
+        }
+
+        const pendingTimer = hostDisconnectTimers.get(code);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          hostDisconnectTimers.delete(code);
+        }
+
+        const joined = await roomService.joinRoom(code, user, connId);
+        currentRoomCode = joined.room.roomCode;
+        await setupPubSub(currentRoomCode);
+
+        send({
+          type: "ROOM_STATE",
+          room: joined.room,
+          members: joined.members,
+          queue: joined.queue,
+          isHost: joined.isHost,
+        });
+
+        if (joined.isNewMember) {
+          await pubsub.publish(currentRoomCode, {
+            type: "MEMBER_JOINED",
+            member: joined.member,
+          });
+        }
+      };
+
+      // 1. Optional Handshake Query Parameters (?token=...&roomCode=...)
       const query = req.query as {
         token?: string;
         roomCode?: string;
@@ -71,39 +169,15 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
             displayName: user.displayName,
           });
 
-          // Auto-join room if roomCode supplied in query
           if (query.roomCode) {
             try {
-              // Cancel pending host disconnect timer if this user is the reconnecting host
-              const pendingTimer = hostDisconnectTimers.get(query.roomCode.toUpperCase());
-              if (pendingTimer) {
-                clearTimeout(pendingTimer);
-                hostDisconnectTimers.delete(query.roomCode.toUpperCase());
-              }
-
-              const joined = await roomService.joinRoom(query.roomCode, user);
-              currentRoomCode = joined.room.roomCode;
-              await setupPubSub(currentRoomCode);
-
-              send({
-                type: "ROOM_STATE",
-                room: joined.room,
-                members: joined.members,
-                queue: joined.queue,
-                isHost: joined.isHost,
-              });
-
-              // Announce join to room via pubsub
-              await pubsub.publish(currentRoomCode, {
-                type: "MEMBER_JOINED",
-                member: joined.member,
-              });
+              await joinRoomWithCleanup(query.roomCode);
             } catch (err: any) {
               sendError(err.message || "JOIN_FAILED", "Failed to auto-join room");
             }
           }
         } else {
-          socket.close(4401, "Unauthorized");
+          closeUnauthorized("Unauthorized");
           return;
         }
       }
@@ -111,25 +185,39 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
       // 2. Auth Timeout for connections without token in query (5 seconds)
       const authTimeout = setTimeout(() => {
         if (!user) {
-          socket.close(4401, "Auth timeout");
+          closeUnauthorized("Auth timeout");
         }
       }, 5000);
 
       // 3. Incoming Message Dispatcher
       socket.on("message", async (data: Buffer | string) => {
         const recvTime = Date.now();
-        let message: ClientMessage;
+        let rawJson: unknown;
 
         try {
-          message = JSON.parse(data.toString());
+          rawJson = JSON.parse(data.toString());
         } catch {
           sendError("INVALID_JSON", "Message must be valid JSON");
           return;
         }
 
+        const parsed = clientMessageSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          sendError(
+            "VALIDATION_ERROR",
+            parsed.error.issues[0]?.message || "Invalid message payload"
+          );
+          return;
+        }
+
+        const message = parsed.data;
+
         // Handle In-Band Auth Handshake
         if (message.type === "AUTH_HANDSHAKE") {
-          user = await authenticateToken(fastify, message.token);
+          user = await authenticateToken(fastify, message.token, {
+            displayName: message.displayName,
+            avatarUrl: message.avatarUrl,
+          });
           if (user) {
             clearTimeout(authTimeout);
             send({
@@ -138,12 +226,11 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
               displayName: user.displayName,
             });
           } else {
-            socket.close(4401, "Unauthorized");
+            closeUnauthorized("Unauthorized");
           }
           return;
         }
 
-        // Ensure user is authenticated for all subsequent actions
         if (!user) {
           sendError("UNAUTHORIZED", "Authentication required");
           return;
@@ -157,7 +244,8 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
             serverRecvTime: recvTime,
             serverSendTime: Date.now(),
           });
-          if (currentRoomCode) {
+          if (currentRoomCode && recvTime - lastTouchAt >= 30_000) {
+            lastTouchAt = recvTime;
             roomService.touchMember(currentRoomCode, user.id).catch(() => {});
           }
           return;
@@ -166,11 +254,17 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
         // --- Room Creation ---
         if (message.type === "ROOM_CREATE") {
           try {
+            if (currentRoomCode) {
+              await leaveCurrentRoomExplicitly();
+            }
+
             const created = await roomService.createRoom(user, {
               privacy: message.privacy,
               allowGuestQueue: message.allowGuestQueue,
               initialTrack: message.initialTrack,
               initialPositionMs: message.initialPositionMs,
+              friendIds: message.friendIds,
+              connId,
             });
 
             currentRoomCode = created.room.roomCode;
@@ -184,7 +278,7 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
               isHost: true,
             });
           } catch (err: any) {
-            sendError("CREATE_FAILED", err.message || "Failed to create room");
+            sendError(err.message || "CREATE_FAILED", "Failed to create room");
           }
           return;
         }
@@ -192,31 +286,7 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
         // --- Room Join ---
         if (message.type === "ROOM_JOIN") {
           try {
-            const code = message.roomCode.toUpperCase().trim();
-
-            // Cancel host disconnect timer if this user was host
-            const pendingTimer = hostDisconnectTimers.get(code);
-            if (pendingTimer) {
-              clearTimeout(pendingTimer);
-              hostDisconnectTimers.delete(code);
-            }
-
-            const joined = await roomService.joinRoom(code, user);
-            currentRoomCode = joined.room.roomCode;
-            await setupPubSub(currentRoomCode);
-
-            send({
-              type: "ROOM_STATE",
-              room: joined.room,
-              members: joined.members,
-              queue: joined.queue,
-              isHost: joined.isHost,
-            });
-
-            await pubsub.publish(currentRoomCode, {
-              type: "MEMBER_JOINED",
-              member: joined.member,
-            });
+            await joinRoomWithCleanup(message.roomCode);
           } catch (err: any) {
             sendError(err.message || "JOIN_FAILED", "Failed to join room");
           }
@@ -226,44 +296,14 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
         // --- Room Leave ---
         if (message.type === "ROOM_LEAVE") {
           if (!currentRoomCode) return;
-
           try {
-            const left = await roomService.leaveRoom(currentRoomCode, user.id);
-            if (pubsubHandler) {
-              await pubsub.unsubscribe(currentRoomCode, pubsubHandler);
-              pubsubHandler = null;
-            }
-
-            const codeToNotify = currentRoomCode;
-            currentRoomCode = null;
-
-            if (left.isRoomClosed) {
-              await pubsub.publish(codeToNotify, {
-                type: "ROOM_CLOSED",
-                reason: "Host left and no members remain",
-              });
-            } else {
-              await pubsub.publish(codeToNotify, {
-                type: "MEMBER_LEFT",
-                userId: user.id,
-                newHostId: left.newHost?.userId,
-              });
-
-              if (left.newHost) {
-                await pubsub.publish(codeToNotify, {
-                  type: "HOST_TRANSFER",
-                  newHostId: left.newHost.userId,
-                  newHostName: left.newHost.displayName,
-                });
-              }
-            }
+            await leaveCurrentRoomExplicitly();
           } catch (err: any) {
             sendError("LEAVE_FAILED", err.message || "Failed to leave room");
           }
           return;
         }
 
-        // All subsequent actions require being actively in a room
         if (!currentRoomCode) {
           sendError("NOT_IN_ROOM", "You are not currently in a room");
           return;
@@ -461,14 +501,30 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
             pubsubHandler = null;
           }
 
+          const remainingConns = await roomService.removeConnection(
+            roomCode,
+            leavingUserId,
+            connId
+          );
+          if (remainingConns > 0) {
+            return;
+          }
+
           const room = await roomService.getRoom(roomCode);
           if (!room) return;
 
-          // If leaving user is the Host, start the 45-second Grace Period!
           if (room.hostId === leavingUserId) {
+            const existingTimer = hostDisconnectTimers.get(roomCode);
+            if (existingTimer) clearTimeout(existingTimer);
+
             const timer = setTimeout(async () => {
               hostDisconnectTimers.delete(roomCode);
-              // Grace period expired: execute room leave
+              const connsNow = await roomService.getUserConnectionCount(
+                roomCode,
+                leavingUserId
+              );
+              if (connsNow > 0) return;
+
               const left = await roomService.leaveRoom(roomCode, leavingUserId);
               if (left.isRoomClosed) {
                 await pubsub.publish(roomCode, {
@@ -491,7 +547,6 @@ export async function jamWebSocketRoutes(fastify: FastifyInstance): Promise<void
 
             hostDisconnectTimers.set(roomCode, timer);
           } else {
-            // Listener disconnect: immediate departure
             const left = await roomService.leaveRoom(roomCode, leavingUserId);
             await pubsub.publish(roomCode, {
               type: "MEMBER_LEFT",

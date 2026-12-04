@@ -39,6 +39,7 @@ export interface JamRoomMeta {
   hostName: string;
   privacy: RoomPrivacy;
   allowGuestQueue: boolean;
+  maxParticipants?: number;
   playbackState: JamPlaybackState;
   currentTrack: JamTrack | null;
   anchorPositionMs: number;
@@ -49,7 +50,12 @@ export interface JamRoomMeta {
 
 // Client -> Server outgoing messages
 export type ClientMessage =
-  | { type: "AUTH_HANDSHAKE"; token: string }
+  | {
+      type: "AUTH_HANDSHAKE";
+      token: string;
+      displayName?: string;
+      avatarUrl?: string | null;
+    }
   | { type: "SYNC_PING"; clientSendTime: number }
   | {
       type: "ROOM_CREATE";

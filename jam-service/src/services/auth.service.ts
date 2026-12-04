@@ -4,13 +4,15 @@ import type { AuthenticatedUser } from "../types";
 
 export interface AccessTokenPayload {
   sub: string;
-  email: string;
-  role: string;
+  email?: string;
+  role?: string;
   tokenVersion: number;
+  tokenType?: "access" | "refresh";
 }
 
 /**
  * Validates a JWT access token and checks active token_version in Redis.
+ * Rejects refresh tokens (either marked with tokenType === "refresh" or missing email).
  */
 export async function authenticateToken(
   fastify: FastifyInstance,
@@ -21,6 +23,10 @@ export async function authenticateToken(
     const payload = fastify.jwt.verify<AccessTokenPayload>(token);
 
     if (!payload || !payload.sub) {
+      return null;
+    }
+
+    if (payload.tokenType === "refresh" || !payload.email) {
       return null;
     }
 
@@ -36,7 +42,7 @@ export async function authenticateToken(
     }
 
     // Retrieve cached user profile from Redis if available
-    let displayName = extraProfile?.displayName;
+    let displayName = extraProfile?.displayName?.trim() || undefined;
     let avatarUrl = extraProfile?.avatarUrl ?? null;
 
     if (!displayName) {
@@ -45,7 +51,7 @@ export async function authenticateToken(
         try {
           const parsed = JSON.parse(cachedProfile);
           displayName = parsed.displayName;
-          avatarUrl = parsed.avatarUrl ?? null;
+          avatarUrl = avatarUrl ?? parsed.avatarUrl ?? null;
         } catch {
           // ignore parsing error
         }

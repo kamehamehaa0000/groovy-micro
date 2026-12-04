@@ -21,6 +21,21 @@ function getWsUrl(): string {
   return `${protocol}//${host}:4001/jam/ws`;
 }
 
+function isTokenExpiredOrExpiring(token: string | null): boolean {
+  if (!token) return true;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return true;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const payload = JSON.parse(atob(padded)) as { exp?: number };
+    if (typeof payload.exp !== "number") return false;
+    return payload.exp * 1000 <= Date.now() + 10_000;
+  } catch {
+    return true;
+  }
+}
+
 interface JamStoreState {
   ws: WebSocket | null;
   isConnected: boolean;
@@ -97,68 +112,64 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
       return connectingPromise;
     }
 
+    if (isTokenExpiredOrExpiring(useAuthStore.getState().accessToken)) {
+      await useAuthStore.getState().checkAuth().catch(() => {});
+    }
+
     const token = useAuthStore.getState().accessToken;
     const user = useAuthStore.getState().user;
 
+    if (!token) {
+      throw new Error("Please sign in to connect to Live Jam.");
+    }
+
     const baseWsUrl = getWsUrl();
-    const url = new URL(baseWsUrl);
-    if (token) url.searchParams.set("token", token);
-    if (user?.displayName) url.searchParams.set("displayName", user.displayName);
-    if (user?.avatarUrl) url.searchParams.set("avatarUrl", user.avatarUrl);
 
     connectingPromise = new Promise<WebSocket>((resolve, reject) => {
       let settled = false;
-      const ws = new WebSocket(url.toString());
+      let authTimeout: ReturnType<typeof setTimeout> | null = null;
+      const ws = new WebSocket(baseWsUrl);
 
-      // Timeout connection attempt if neither open nor error fired within 8s
-      const connTimeout = setTimeout(() => {
+      const failConnect = (err: Error) => {
         if (!settled) {
           settled = true;
+          clearTimeout(connTimeout);
+          if (authTimeout) clearTimeout(authTimeout);
           connectingPromise = null;
-          try {
-            ws.close();
-          } catch {}
-          reject(new Error("Live Jam connection timed out."));
+          reject(err);
         }
+      };
+
+      const connTimeout = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {}
+        failConnect(new Error("Live Jam connection timed out."));
       }, 8000);
 
       ws.onopen = () => {
         set({ ws, isConnected: true, errorMessage: null });
-        get().syncClock();
 
-        // Periodic clock sync every 45s
-        if (syncInterval) clearInterval(syncInterval);
-        syncInterval = setInterval(() => {
-          if (get().isConnected) get().syncClock();
-        }, 45000);
-
-        if (!token) {
-          // Unauthenticated or guest: resolve immediately
-          if (!settled) {
-            settled = true;
-            clearTimeout(connTimeout);
-            connectingPromise = null;
-            resolve(ws);
-          }
-          return;
-        }
-
-        // Authenticated user: wait for AUTH_SUCCESS message from server (max 2.5s)
-        const authFallbackTimeout = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(connTimeout);
-            connectingPromise = null;
-            resolve(ws);
-          }
-        }, 2500);
+        authTimeout = setTimeout(() => {
+          try {
+            ws.close();
+          } catch {}
+          failConnect(new Error("Live Jam authentication timed out."));
+        }, 4000);
 
         const authHandler = (event: MessageEvent) => {
           try {
             const data = JSON.parse(event.data.toString());
             if (data.type === "AUTH_SUCCESS" || data.type === "ROOM_STATE") {
-              clearTimeout(authFallbackTimeout);
+              if (authTimeout) clearTimeout(authTimeout);
               ws.removeEventListener("message", authHandler);
+
+              get().syncClock();
+              if (syncInterval) clearInterval(syncInterval);
+              syncInterval = setInterval(() => {
+                if (get().isConnected) get().syncClock();
+              }, 45000);
+
               if (!settled) {
                 settled = true;
                 clearTimeout(connTimeout);
@@ -166,14 +177,8 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
                 resolve(ws);
               }
             } else if (data.type === "ERROR" && data.code === "UNAUTHORIZED") {
-              clearTimeout(authFallbackTimeout);
               ws.removeEventListener("message", authHandler);
-              if (!settled) {
-                settled = true;
-                clearTimeout(connTimeout);
-                connectingPromise = null;
-                reject(new Error(data.message || "Unauthorized session"));
-              }
+              failConnect(new Error(data.message || "Unauthorized session"));
             }
           } catch {
             // ignore
@@ -181,27 +186,29 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
         };
 
         ws.addEventListener("message", authHandler);
+        ws.send(
+          JSON.stringify({
+            type: "AUTH_HANDSHAKE",
+            token,
+            displayName: user?.displayName,
+            avatarUrl: user?.avatarUrl ?? null,
+          })
+        );
       };
 
-      ws.onerror = (err) => {
-        console.error("[JamWS] WebSocket error:", err);
+      ws.onerror = () => {
         set({ isConnected: false, syncStatus: "disconnected" });
-        if (!settled) {
-          settled = true;
-          clearTimeout(connTimeout);
-          connectingPromise = null;
-          reject(err);
-        }
+        failConnect(new Error("Failed to connect to Live Jam server."));
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         set({
           ws: null,
           isConnected: false,
           syncStatus: "disconnected",
         });
         if (syncInterval) clearInterval(syncInterval);
-        connectingPromise = null;
+        failConnect(new Error(event.reason || "Live Jam connection closed."));
       };
 
       ws.onmessage = (event) => {
@@ -242,7 +249,22 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
 
     const sendPing = () =>
       new Promise<void>((resolve) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          resolve();
+          return;
+        }
         const t1 = Date.now();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(pingTimeout);
+          ws.removeEventListener("message", handler);
+          resolve();
+        };
+
+        const pingTimeout = setTimeout(finish, 3000);
+
         const handler = (event: MessageEvent) => {
           try {
             const data = JSON.parse(event.data.toString());
@@ -256,19 +278,23 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
 
               rtts.push(rtt);
               offsets.push(offset);
-              ws.removeEventListener("message", handler);
-              resolve();
+              finish();
             }
           } catch {
-            ws.removeEventListener("message", handler);
-            resolve();
+            finish();
           }
         };
 
         ws.addEventListener("message", handler);
-        ws.send(JSON.stringify({ type: "SYNC_PING", clientSendTime: t1 }));
+        try {
+          ws.send(JSON.stringify({ type: "SYNC_PING", clientSendTime: t1 }));
+        } catch {
+          finish();
+        }
       });
 
+    await sendPing();
+    await new Promise((r) => setTimeout(r, 50));
     await sendPing();
     await new Promise((r) => setTimeout(r, 50));
     await sendPing();
@@ -458,49 +484,49 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
 
   broadcastPlay: (positionMs: number) => {
     const { ws, isHost, activeRoom } = get();
-    if (!ws || !isHost || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !isHost || !activeRoom) return;
     ws.send(JSON.stringify({ type: "HOST_PLAY", positionMs }));
   },
 
   broadcastPause: (positionMs: number) => {
     const { ws, isHost, activeRoom } = get();
-    if (!ws || !isHost || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !isHost || !activeRoom) return;
     ws.send(JSON.stringify({ type: "HOST_PAUSE", positionMs }));
   },
 
   broadcastSeek: (positionMs: number) => {
     const { ws, isHost, activeRoom } = get();
-    if (!ws || !isHost || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !isHost || !activeRoom) return;
     ws.send(JSON.stringify({ type: "HOST_SEEK", positionMs }));
   },
 
   broadcastTrackChange: (track: JamTrack, positionMs = 0) => {
     const { ws, isHost, activeRoom } = get();
-    if (!ws || !isHost || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !isHost || !activeRoom) return;
     ws.send(JSON.stringify({ type: "HOST_CHANGE_TRACK", track, positionMs }));
   },
 
   transferHost: (newHostUserId: string) => {
     const { ws, isHost, activeRoom } = get();
-    if (!ws || !isHost || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !isHost || !activeRoom) return;
     ws.send(JSON.stringify({ type: "HOST_TRANSFER", newHostUserId }));
   },
 
   addToJamQueue: (track: JamTrack) => {
     const { ws, activeRoom } = get();
-    if (!ws || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !activeRoom) return;
     ws.send(JSON.stringify({ type: "QUEUE_ADD", track }));
   },
 
   removeFromJamQueue: (index: number) => {
     const { ws, activeRoom } = get();
-    if (!ws || !activeRoom) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !activeRoom) return;
     ws.send(JSON.stringify({ type: "QUEUE_REMOVE", index }));
   },
 
   reorderJamQueue: (fromIndex: number, toIndex: number) => {
     const { ws, activeRoom, isHost } = get();
-    if (!ws || !activeRoom || !isHost) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !activeRoom || !isHost) return;
     ws.send(JSON.stringify({ type: "QUEUE_REORDER", fromIndex, toIndex }));
   },
 

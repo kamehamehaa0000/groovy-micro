@@ -714,12 +714,13 @@ async function runTests() {
     }
     console.log("   ✅ Non-owner (User B) blocked with 404 outside Jam session");
 
-    // Put User A & User B into active Jam room
+    // Put User A & User B into active Jam room with personalSong as currentTrack
     const roomCode = "JAM-LOCKER";
     await redis.set(`jam:user:${userAId}:active_room`, roomCode, "EX", 300);
     await redis.set(`jam:user:${userBId}:active_room`, roomCode, "EX", 300);
     await redis.hset(`jam:session:${roomCode}:members`, userAId, JSON.stringify({ userId: userAId }));
     await redis.hset(`jam:session:${roomCode}:members`, userBId, JSON.stringify({ userId: userBId }));
+    await redis.hset(`jam:session:${roomCode}:meta`, "currentTrack", JSON.stringify({ id: personalSong.id }));
 
     // Non-owner streams during active Jam session -> Authorized!
     const streamResBJam = await app.inject({
@@ -732,10 +733,23 @@ async function runTests() {
     }
     console.log("   ✅ Non-owner (User B) successfully authorized to stream via Live Jam room session");
 
+    // Non-owner streaming a DIFFERENT personal song NOT in the Jam room -> blocked (404)
+    await redis.hset(`jam:session:${roomCode}:meta`, "currentTrack", JSON.stringify({ id: "00000000-0000-0000-0000-000000000000" }));
+    const streamResBNotInJam = await app.inject({
+      method: "GET",
+      url: `/api/v1/songs/${personalSong.id}/stream`,
+      headers: { authorization: `Bearer ${userBToken}` },
+    });
+    if (streamResBNotInJam.statusCode !== 404) {
+      throw new Error(`Expected 404 for personal song not in Jam room, got ${streamResBNotInJam.statusCode}`);
+    }
+    console.log("   ✅ Non-owner (User B) blocked with 404 for personal song NOT playing/queued in Jam");
+
     // Cleanup Jam keys
     await redis.del(`jam:user:${userAId}:active_room`);
     await redis.del(`jam:user:${userBId}:active_room`);
     await redis.del(`jam:session:${roomCode}:members`);
+    await redis.del(`jam:session:${roomCode}:meta`);
 
     // 8. GET /api/v1/storage/personal-collection/releases
     console.log("\n8️⃣ Testing GET /api/v1/storage/personal-collection/releases...");

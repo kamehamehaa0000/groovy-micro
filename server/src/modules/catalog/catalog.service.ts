@@ -1411,12 +1411,35 @@ export class CatalogService {
       try {
         const userActiveRoom = await redis.get(`jam:user:${currentUserId}:active_room`);
         if (userActiveRoom) {
-          const isMember = await redis.hexists(
-            `jam:session:${userActiveRoom.toUpperCase()}:members`,
-            publicSong.uploaderUserId
-          );
-          if (isMember === 1) {
-            isJamAuthorized = true;
+          const roomCode = userActiveRoom.toUpperCase();
+          const [uploaderInRoom, requesterInRoom, currentTrackRaw, queueRaw] = await Promise.all([
+            redis.hexists(`jam:session:${roomCode}:members`, publicSong.uploaderUserId),
+            redis.hexists(`jam:session:${roomCode}:members`, currentUserId),
+            redis.hget(`jam:session:${roomCode}:meta`, "currentTrack"),
+            redis.lrange(`jam:session:${roomCode}:queue`, 0, -1),
+          ]);
+          if (uploaderInRoom === 1 && requesterInRoom === 1) {
+            let trackInRoom = false;
+            if (currentTrackRaw) {
+              try {
+                const parsedTrack = JSON.parse(currentTrackRaw) as { id?: string } | null;
+                if (parsedTrack?.id === publicSong.id) {
+                  trackInRoom = true;
+                }
+              } catch {}
+            }
+            if (!trackInRoom && queueRaw.length > 0) {
+              for (const rawItem of queueRaw) {
+                try {
+                  const qTrack = JSON.parse(rawItem) as { id?: string } | null;
+                  if (qTrack?.id === publicSong.id) {
+                    trackInRoom = true;
+                    break;
+                  }
+                } catch {}
+              }
+            }
+            isJamAuthorized = trackInRoom;
           }
         }
       } catch (jamErr) {

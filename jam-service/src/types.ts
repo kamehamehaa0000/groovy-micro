@@ -8,11 +8,17 @@ export interface PlayerTrack {
   id: string;
   title: string;
   duration: number; // in seconds
-  audioUrl?: string;
-  streamUrl?: string;
+  audioUrl?: string | null;
+  streamUrl?: string | null;
   artworkUrl?: string | null;
+  artistId?: string;
   artistName?: string;
+  artistSlug?: string;
+  albumId?: string | null;
   albumTitle?: string | null;
+  albumSlug?: string | null;
+  hlsManifestUrl?: string | null;
+  rawAudioKey?: string | null;
   addedByUserId?: string;
   addedByDisplayName?: string;
 }
@@ -32,6 +38,7 @@ export interface JamRoomMeta {
   hostName: string;
   privacy: RoomPrivacy;
   allowGuestQueue: boolean;
+  maxParticipants: number;
   playbackState: PlaybackState;
   currentTrack: PlayerTrack | null;
   anchorPositionMs: number;
@@ -51,7 +58,12 @@ export interface AuthenticatedUser {
 
 // Client -> Server incoming WebSocket message types
 export type ClientMessage =
-  | { type: "AUTH_HANDSHAKE"; token: string }
+  | {
+      type: "AUTH_HANDSHAKE";
+      token: string;
+      displayName?: string;
+      avatarUrl?: string | null;
+    }
   | { type: "SYNC_PING"; clientSendTime: number }
   | {
       type: "ROOM_CREATE";
@@ -59,6 +71,7 @@ export type ClientMessage =
       allowGuestQueue?: boolean;
       initialTrack?: PlayerTrack;
       initialPositionMs?: number;
+      friendIds?: string[];
     }
   | { type: "ROOM_JOIN"; roomCode: string }
   | { type: "ROOM_LEAVE" }

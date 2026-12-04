@@ -23,6 +23,48 @@ import { NotificationService } from "../notifications/notification.service";
 
 export class SocialService {
   private notificationService = new NotificationService();
+
+  private static readonly FRIENDS_CACHE_TTL_SEC = 86400;
+  private static readonly FRIENDS_EMPTY_SENTINEL = "__EMPTY__";
+
+  private socialFriendsKey(userId: string): string {
+    return `user:${userId}:social:friends`;
+  }
+
+  /**
+   * Keeps `user:<id>:social:friends` (consumed by jam-service) in sync when
+   * follow relationships change. Only mutates an existing cache key or adds a
+   * mutual pair; full hydration happens lazily via `getMutualFriendIds`.
+   */
+  private async syncMutualFriendsCache(
+    userA: string,
+    userB: string,
+    isMutual: boolean
+  ): Promise<void> {
+    try {
+      const pairs: [string, string][] = [
+        [userA, userB],
+        [userB, userA],
+      ];
+      for (const [owner, friend] of pairs) {
+        const key = this.socialFriendsKey(owner);
+        const exists = await redis.exists(key);
+        if (!exists) continue;
+        if (isMutual) {
+          await redis.srem(key, SocialService.FRIENDS_EMPTY_SENTINEL);
+          await redis.sadd(key, friend);
+        } else {
+          await redis.srem(key, friend);
+          if ((await redis.scard(key)) === 0) {
+            await redis.sadd(key, SocialService.FRIENDS_EMPTY_SENTINEL);
+          }
+        }
+        await redis.expire(key, SocialService.FRIENDS_CACHE_TTL_SEC);
+      }
+    } catch (err) {
+      console.warn("[SocialService] Failed to sync mutual friends Redis cache:", err);
+    }
+  }
   /**
    * Follows a user. If the target user has isPrivateAccount = true,
    * creates a PENDING follow request. Otherwise, creates an ACCEPTED follow immediately.
@@ -129,6 +171,9 @@ export class SocialService {
     }
 
     const isMutual = initialStatus === "ACCEPTED" ? await this.isMutualFriend(followerId, targetUserId) : false;
+    if (isMutual) {
+      await this.syncMutualFriendsCache(followerId, targetUserId, true);
+    }
 
     return {
       status: initialStatus,
@@ -153,6 +198,7 @@ export class SocialService {
     await redis.srem(cacheKeys.social.userFollowing(followerId), targetUserId);
     await redis.srem(cacheKeys.social.userFollowers(targetUserId), followerId);
     await redis.srem(cacheKeys.social.incomingRequests(targetUserId), followerId);
+    await this.syncMutualFriendsCache(followerId, targetUserId, false);
     await this.bumpFeedVersion(followerId);
 
     return { success: true };
@@ -221,6 +267,9 @@ export class SocialService {
     }
 
     const isMutual = await this.isMutualFriend(targetUserId, requesterId);
+    if (isMutual) {
+      await this.syncMutualFriendsCache(targetUserId, requesterId, true);
+    }
 
     return { success: true, status: "ACCEPTED", isMutualFriend: isMutual };
   }
@@ -395,6 +444,31 @@ export class SocialService {
       );
 
     return mutuals;
+  }
+
+  /**
+   * Returns mutual friend IDs and hydrates `user:<id>:social:friends` in Redis.
+   */
+  async getMutualFriendIds(userId: string): Promise<string[]> {
+    const mutuals = await this.getMutualFriends(userId);
+    const friendIds = mutuals.map((m) => m.id);
+    const key = this.socialFriendsKey(userId);
+
+    try {
+      const pipeline = redis.pipeline();
+      pipeline.del(key);
+      if (friendIds.length > 0) {
+        pipeline.sadd(key, ...friendIds);
+      } else {
+        pipeline.sadd(key, SocialService.FRIENDS_EMPTY_SENTINEL);
+      }
+      pipeline.expire(key, SocialService.FRIENDS_CACHE_TTL_SEC);
+      await pipeline.exec();
+    } catch (err) {
+      console.warn("[SocialService] Failed to hydrate mutual friends Redis cache:", err);
+    }
+
+    return friendIds;
   }
 
   /**

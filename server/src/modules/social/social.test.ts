@@ -241,6 +241,39 @@ async function runSocialTests() {
   const releasesFeedData = JSON.parse(releasesFeedRes.body);
   console.log(`   ✅ Filtered releases feed returned ${releasesFeedData.items.length} release items`);
 
+  // Test internal Jam user-context endpoint + Redis mutual friends hydration
+  const internalDeniedRes = await app.inject({
+    method: "GET",
+    url: `/api/v1/internal/jam/user-context/${userA.id}`,
+    headers: { "x-internal-secret": "wrong_secret" },
+  });
+  if (internalDeniedRes.statusCode !== 401) {
+    throw new Error(`Expected 401 for bad internal secret, got ${internalDeniedRes.statusCode}`);
+  }
+
+  const internalSecret =
+    process.env.INTERNAL_API_SECRET || "groovy_internal_dev_secret_32chars!";
+  const internalOkRes = await app.inject({
+    method: "GET",
+    url: `/api/v1/internal/jam/user-context/${userA.id}`,
+    headers: { "x-internal-secret": internalSecret },
+  });
+  if (internalOkRes.statusCode !== 200) {
+    throw new Error(`Internal jam context failed (${internalOkRes.statusCode}): ${internalOkRes.body}`);
+  }
+  const internalCtx = JSON.parse(internalOkRes.body);
+  if (typeof internalCtx.canHostJam !== "boolean" || !Array.isArray(internalCtx.friendIds)) {
+    throw new Error(`Unexpected internal jam context payload: ${internalOkRes.body}`);
+  }
+  if (!internalCtx.friendIds.includes(userB.id)) {
+    throw new Error(`Expected userB (${userB.id}) in userA friendIds, got ${JSON.stringify(internalCtx.friendIds)}`);
+  }
+  const cachedFriendMember = await redis.sismember(`user:${userA.id}:social:friends`, userB.id);
+  if (cachedFriendMember !== 1) {
+    throw new Error("Expected user:<id>:social:friends Redis set to be hydrated");
+  }
+  console.log("   ✅ Internal Jam user-context endpoint & Redis mutual-friends hydration verified");
+
   console.log("\n🎉 ALL SOCIAL FOLLOW, FRIEND REQUEST, ACTIVITY & FEED TESTS PASSED!\n");
   } finally {
     console.log("🧹 Cleaning up social test users and Redis keys...");
@@ -251,7 +284,11 @@ async function runSocialTests() {
         `groovy:presence:user:${userA.id}`,
         `groovy:player:active_device:${userA.id}`,
         `groovy:player:state:${userA.id}`,
-        `groovy:social:feed:version:${userA.id}`
+        `groovy:social:feed:version:${userA.id}`,
+        `user:${userA.id}:social:friends`,
+        `groovy:sub:user:${userA.id}:meta`,
+        `groovy:sub:user:${userA.id}:entitlements`,
+        `groovy:sub:user:${userA.id}:entitlements:set`
       );
       const feedKeysA = await redis.keys(`groovy:social:feed:${userA.id}:*`);
       if (feedKeysA.length > 0) await redis.del(...feedKeysA);
