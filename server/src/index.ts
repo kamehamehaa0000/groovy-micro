@@ -90,9 +90,14 @@ export { redis }
 export async function bootstrap(
   options: { listen?: boolean } = { listen: true },
 ) {
+  const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+
   // 1. Plugins
   await app.register(cors, {
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    origin: allowedOrigins.length > 0 ? allowedOrigins : ['http://localhost:5173'],
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   })

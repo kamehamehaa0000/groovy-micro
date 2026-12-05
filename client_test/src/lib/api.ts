@@ -1,5 +1,23 @@
 import { useAuthStore } from "../stores/auth.store";
 
+const API_BASE_URL = (import.meta.env.VITE_API_URL || "")
+  .trim()
+  .replace(/\/+$/, "");
+
+/**
+ * Resolves an API path against `VITE_API_URL` (e.g. `https://api.yourdomain.com`)
+ * when deployed on Vercel separately from the VPS, or returns the relative path
+ * unchanged when running behind the local Vite dev proxy.
+ */
+export function resolveApiUrl(path: string): string {
+  if (!path) return API_BASE_URL;
+  if (/^https?:\/\//i.test(path) || !API_BASE_URL) {
+    return path;
+  }
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return `${API_BASE_URL}${normalized}`;
+}
+
 let isRefreshing = false;
 let failedQueue: Array<{
   resolve: (value: any) => void;
@@ -103,7 +121,7 @@ async function apiFetchInternal<T = any>(
     credentials: "include", // Essential for httpOnly refresh_token cookie
   };
 
-  const response = await fetch(endpoint, config);
+  const response = await fetch(resolveApiUrl(endpoint), config);
 
   // If 401 Unauthorized and not already retried / refreshing / logging in
   if (
@@ -129,7 +147,7 @@ async function apiFetchInternal<T = any>(
     isRefreshing = true;
 
     try {
-      const refreshRes = await fetch("/api/v1/auth/refresh", {
+      const refreshRes = await fetch(resolveApiUrl("/api/v1/auth/refresh"), {
         method: "POST",
         credentials: "include",
       });

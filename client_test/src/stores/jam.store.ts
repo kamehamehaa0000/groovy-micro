@@ -18,6 +18,11 @@ function getWsUrl(): string {
   const isSecure = window.location.protocol === "https:";
   const protocol = isSecure ? "wss:" : "ws:";
   if (import.meta.env.PROD) {
+    const apiUrl = (import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
+    if (apiUrl) {
+      const wsOrigin = apiUrl.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+      return `${wsOrigin}/jam/ws`;
+    }
     return `${protocol}//${window.location.host}/jam/ws`;
   }
   const host = window.location.hostname || "localhost";

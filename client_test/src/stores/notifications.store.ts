@@ -5,6 +5,7 @@ import {
   type NotificationFilter,
 } from "../lib/notifications.api";
 import { useAuthStore } from "./auth.store";
+import { resolveApiUrl } from "../lib/api";
 
 interface NotificationsState {
   unreadCount: number;
@@ -134,9 +135,11 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
 
       // Always read the freshest access token on initial connect & reconnects
       const token = latestAuth.accessToken;
-      const url = `/api/v1/notifications/stream${
-        token ? `?token=${encodeURIComponent(token)}` : ""
-      }`;
+      const url = resolveApiUrl(
+        `/api/v1/notifications/stream${
+          token ? `?token=${encodeURIComponent(token)}` : ""
+        }`
+      );
 
       try {
         eventSource = new EventSource(url, { withCredentials: true });

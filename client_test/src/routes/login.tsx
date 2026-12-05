@@ -17,6 +17,7 @@ import {
   saveAuthRedirect,
 } from '../lib/auth-redirect'
 import { H2 } from '../Components/ui/typography'
+import { resolveApiUrl } from '../lib/api'
 
 const loginSearchSchema = z.object({
   redirect: z.string().optional(),
@@ -204,7 +205,7 @@ function LoginComponent() {
 
       {/* Google OAuth Button */}
       <a
-        href="/api/v1/auth/google"
+        href={resolveApiUrl('/api/v1/auth/google')}
         onClick={() => {
           const destination = resolveRedirectTarget(redirectParam)
           saveAuthRedirect(destination)

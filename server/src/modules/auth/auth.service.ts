@@ -20,6 +20,7 @@ import {
   ACCESS_TOKEN_TTL_SEC,
   REFRESH_TOKEN_TTL_SEC,
   generateTokenIdentifiers,
+  getPrimaryClientUrl,
   type GoogleUserInfo,
 } from './auth.utils'
 import type {
@@ -317,7 +318,7 @@ export class AuthService {
 
     // 4. Generate email verification token & dispatch asynchronously
     const rawToken = await this.generateAndStoreVerificationToken(newUser.id)
-    const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173'
+    const clientUrl = getPrimaryClientUrl()
     const verificationUrl = `${clientUrl}/verify-email?token=${rawToken}`
 
     this.mailService
@@ -703,7 +704,7 @@ export class AuthService {
     }
 
     const rawToken = await this.generateAndStoreVerificationToken(user.id)
-    const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173'
+    const clientUrl = getPrimaryClientUrl()
     const verificationUrl = `${clientUrl}/verify-email?token=${rawToken}`
 
     this.mailService
@@ -773,7 +774,7 @@ export class AuthService {
       user.id,
       normalizedEmail,
     )
-    const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173'
+    const clientUrl = getPrimaryClientUrl()
     const resetUrl = `${clientUrl}/reset-password?token=${rawToken}`
 
     this.mailService

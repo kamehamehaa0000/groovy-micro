@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api } from "../lib/api";
+import { api, resolveApiUrl } from "../lib/api";
 import type { UserProfile } from "../types/auth";
 import { usePlayerStore } from "./player.store";
 
@@ -70,7 +70,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       try {
         set({ isLoading: true });
         // 1. Silent refresh via cookie (with 3.5s timeout so cold/offline backend never stalls the UI)
-        const refreshRes = await fetch("/api/v1/auth/refresh", {
+        const refreshRes = await fetch(resolveApiUrl("/api/v1/auth/refresh"), {
           method: "POST",
           credentials: "include",
           signal: AbortSignal.timeout(3500),
@@ -86,7 +86,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         set({ accessToken: token, isAuthenticated: true });
 
         // 2. Fetch user profile directly (avoiding circular 401 interceptors)
-        const meRes = await fetch("/api/v1/auth/me", {
+        const meRes = await fetch(resolveApiUrl("/api/v1/auth/me"), {
           method: "GET",
           headers: {
             Authorization: `Bearer ${token}`,

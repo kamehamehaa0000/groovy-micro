@@ -1,0 +1,163 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: groovy-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_pg_password}
+      POSTGRES_DB: ${POSTGRES_DB:-groovy}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-groovy}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+
+  redis:
+    image: redis:7-alpine
+    container_name: groovy-redis
+    restart: unless-stopped
+    # Keep noeviction because BullMQ queues share this Redis instance.
+    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+
+  migrate:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: groovy-migrate
+    restart: "no"
+    command: ['bun', 'run', 'db:migrate']
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-change_me_pg_password}@postgres:5432/${POSTGRES_DB:-groovy}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 256m
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: groovy-server
+    restart: unless-stopped
+    expose:
+      - '4000'
+    environment:
+      PORT: 4000
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-change_me_pg_password}@postgres:5432/${POSTGRES_DB:-groovy}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-}
+      COOKIE_SECRET: ${COOKIE_SECRET:-}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-}
+      CLIENT_URL: ${CLIENT_URL:-http://localhost:5173}
+      COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      ACCESS_TOKEN_TTL_SEC: ${ACCESS_TOKEN_TTL_SEC:-900}
+      REFRESH_TOKEN_TTL_SEC: ${REFRESH_TOKEN_TTL_SEC:-604800}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET_NAME: ${R2_BUCKET_NAME:-groovy-media}
+      CDN_BASE_URL: ${CDN_BASE_URL:-}
+      BREVO_API_KEY: ${BREVO_API_KEY:-}
+      BREVO_SENDER_EMAIL: ${BREVO_SENDER_EMAIL:-}
+      BREVO_SENDER_NAME: ${BREVO_SENDER_NAME:-Groovy}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    mem_limit: 512m
+
+  jam-service:
+    build:
+      context: ./jam-service
+      dockerfile: Dockerfile
+    container_name: groovy-jam
+    restart: unless-stopped
+    expose:
+      - '4001'
+    environment:
+      PORT: 4001
+      NODE_ENV: production
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-}
+      CLIENT_URL: ${CLIENT_URL:-http://localhost:5173}
+      SERVER_INTERNAL_URL: http://server:4000
+      CDN_BASE_URL: ${CDN_BASE_URL:-}
+      ALLOWED_CDN_ORIGINS: ${ALLOWED_CDN_ORIGINS:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      server:
+        condition: service_healthy
+    mem_limit: 256m
+
+  media-worker:
+    build:
+      context: ./media-convertion-worker
+      dockerfile: Dockerfile
+    container_name: groovy-media-worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-change_me_pg_password}@postgres:5432/${POSTGRES_DB:-groovy}
+      REDIS_URL: redis://redis:6379
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET_NAME: ${R2_BUCKET_NAME:-groovy-media}
+      CDN_BASE_URL: ${CDN_BASE_URL:-}
+      CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      UPLOAD_CONCURRENCY: ${WORKER_UPLOAD_CONCURRENCY:-8}
+      FFMPEG_THREADS: ${WORKER_FFMPEG_THREADS:-2}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    mem_limit: 512m
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: groovy-caddy
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    environment:
+      API_DOMAIN: ${API_DOMAIN:-:80}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      server:
+        condition: service_healthy
+      jam-service:
+        condition: service_healthy
+    mem_limit: 128m
+
+volumes:
+  pgdata:
+  redisdata:
+  caddy_data:
+  caddy_config:

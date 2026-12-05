@@ -1,4 +1,4 @@
-import { apiFetch } from "./api";
+import { apiFetch, resolveApiUrl } from "./api";
 import type { PlayerStateSnapshot, PlayerTrack, StreamResolution } from "../types/player";
 
 export interface HeartbeatPayload {
@@ -609,9 +609,11 @@ export const playerApi = {
     token?: string | null
   ): boolean {
     if (typeof navigator === "undefined" || !navigator.sendBeacon) return false;
-    const url = `/api/v1/player/session/speaker/leave${
-      token ? `?token=${encodeURIComponent(token)}` : ""
-    }`;
+    const url = resolveApiUrl(
+      `/api/v1/player/session/speaker/leave${
+        token ? `?token=${encodeURIComponent(token)}` : ""
+      }`
+    );
     const body = JSON.stringify({ deviceId, instanceId });
     return navigator.sendBeacon(url, new Blob([body], { type: "application/json" }));
   },
@@ -628,7 +630,7 @@ export const playerApi = {
   ): string {
     const params = new URLSearchParams({ deviceId, instanceId });
     if (token) params.set("token", token);
-    return `/api/v1/player/session/events?${params.toString()}`;
+    return resolveApiUrl(`/api/v1/player/session/events?${params.toString()}`);
   },
 
   /**

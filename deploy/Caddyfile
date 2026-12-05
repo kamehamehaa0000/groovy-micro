@@ -1,0 +1,42 @@
+{$API_DOMAIN::80} {
+	encode gzip zstd
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Live Jam WebSocket service
+	handle /jam/ws* {
+		reverse_proxy jam-service:4001 {
+			transport http {
+				read_timeout 1h
+			}
+		}
+	}
+
+	# Unbuffered long-lived Server-Sent Events (Groovy Connect + Notifications)
+	handle /api/v1/player/session/events* {
+		reverse_proxy server:4000 {
+			flush_interval -1
+			transport http {
+				read_timeout 1h
+			}
+		}
+	}
+
+	handle /api/v1/notifications/stream* {
+		reverse_proxy server:4000 {
+			flush_interval -1
+			transport http {
+				read_timeout 1h
+			}
+		}
+	}
+
+	# Main Modular Monolith API + /healthz
+	handle {
+		reverse_proxy server:4000
+	}
+}

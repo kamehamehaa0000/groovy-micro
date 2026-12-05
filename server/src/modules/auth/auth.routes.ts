@@ -16,6 +16,7 @@ import {
   REFRESH_COOKIE_NAME,
   exchangeGoogleCodeForTokens,
   verifyGoogleIdToken,
+  getPrimaryClientUrl,
 } from "./auth.utils";
 import { requireAuth } from "./auth.guards";
 
@@ -342,7 +343,7 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
    */
   fastify.get("/google/callback", async (request, reply) => {
     const query = request.query as Record<string, string>;
-    const clientUrl = process.env.CLIENT_URL || "http://localhost:5173";
+    const clientUrl = getPrimaryClientUrl();
 
     if (query.error || !query.code) {
       return reply.redirect(`${clientUrl}/login?error=oauth_cancelled`);

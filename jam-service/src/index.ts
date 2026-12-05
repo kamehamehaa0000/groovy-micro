@@ -29,8 +29,17 @@ export async function buildJamApp() {
     });
   }
 
+  const allowedOrigins = config.CLIENT_URL.split(",")
+    .map((s) => s.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+
   await app.register(fastifyCors, {
-    origin: config.NODE_ENV === "production" ? config.CLIENT_URL : true,
+    origin:
+      config.NODE_ENV === "production"
+        ? allowedOrigins.length > 0
+          ? allowedOrigins
+          : false
+        : true,
     credentials: true,
   });
 

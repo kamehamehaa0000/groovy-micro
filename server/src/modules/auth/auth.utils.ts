@@ -14,15 +14,41 @@ export const REFRESH_COOKIE_NAME = "refresh_token";
 
 const isProduction = process.env.NODE_ENV === "production";
 
+function resolveRefreshCookieSameSite(): "lax" | "none" {
+  const raw = process.env.COOKIE_SAME_SITE?.trim().toLowerCase();
+  return raw === "none" ? "none" : "lax";
+}
+
+function resolveRefreshCookieDomain(): string | undefined {
+  const raw = process.env.COOKIE_DOMAIN?.trim();
+  return raw ? raw : undefined;
+}
+
+/**
+ * Resolves the primary frontend origin when CLIENT_URL holds a comma-separated
+ * CORS allowlist (email links, OAuth callback redirects).
+ */
+export function getPrimaryClientUrl(): string {
+  const first = (process.env.CLIENT_URL || "http://localhost:5173")
+    .split(",")[0]
+    ?.trim()
+    .replace(/\/+$/, "");
+  return first || "http://localhost:5173";
+}
+
 /**
  * Returns standard secure cookie configuration for the refresh token.
  */
 export function getRefreshCookieOptions() {
+  const sameSite = resolveRefreshCookieSameSite();
+  const domain = resolveRefreshCookieDomain();
   return {
     path: "/api/v1/auth",
     httpOnly: true,
-    secure: isProduction,
-    sameSite: "lax" as const,
+    // Browsers reject SameSite=None cookies without Secure=true.
+    secure: isProduction || sameSite === "none",
+    sameSite,
+    ...(domain ? { domain } : {}),
     maxAge: REFRESH_TOKEN_TTL_SEC,
   };
 }
@@ -45,11 +71,14 @@ export function setRefreshTokenCookie(
  * Clears the refresh token cookie upon logout.
  */
 export function clearRefreshTokenCookie(reply: FastifyReply): void {
+  const sameSite = resolveRefreshCookieSameSite();
+  const domain = resolveRefreshCookieDomain();
   reply.clearCookie(REFRESH_COOKIE_NAME, {
     path: "/api/v1/auth",
     httpOnly: true,
-    secure: isProduction,
-    sameSite: "lax" as const,
+    secure: isProduction || sameSite === "none",
+    sameSite,
+    ...(domain ? { domain } : {}),
   });
 }
 
