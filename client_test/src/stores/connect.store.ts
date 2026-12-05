@@ -15,6 +15,7 @@ import type {
 } from "../lib/connect-bridge";
 import { useAuthStore } from "./auth.store";
 import { usePlayerStore } from "./player.store";
+import { useJamStore } from "./jam.store";
 import {
   getDeviceInfo,
   getInstanceId,
@@ -138,6 +139,7 @@ export function selectIsRemote(state: {
   youAreSpeaker: boolean;
   sessionView: PlayerSessionView | null;
 }): boolean {
+  if (useJamStore.getState().activeRoom) return false;
   return !state.youAreSpeaker && !!state.sessionView?.session.speaker;
 }
 

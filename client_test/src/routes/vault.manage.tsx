@@ -850,6 +850,9 @@ function PersonalCollectionManagePage() {
     setSuccessMessage(null)
     setUploadProgress(0)
 
+    const uploadedAudio: Array<{ storageKey: string; cleanupToken: string }> = []
+    const committedAudioKeys = new Set<string>()
+
     try {
       // 1. Prepare batch presigned URL requests
       setUploadStatusText('Requesting presigned upload credentials...')
@@ -859,7 +862,16 @@ function PersonalCollectionManagePage() {
         for (const track of release.tracks) {
           const ext = track.file.name.split('.').pop()?.toLowerCase() || 'mp3'
           const mime =
-            track.file.type || (ext === 'flac' ? 'audio/flac' : 'audio/mpeg')
+            track.file.type ||
+            (ext === 'flac'
+              ? 'audio/flac'
+              : ext === 'wav'
+                ? 'audio/wav'
+                : ext === 'ogg'
+                  ? 'audio/ogg'
+                  : ext === 'm4a' || ext === 'aac'
+                    ? 'audio/mp4'
+                    : 'audio/mpeg')
           presignedBatch.push({
             clientFileId: track.id,
             category: 'SONG_AUDIO_RAW' as const,
@@ -872,17 +884,27 @@ function PersonalCollectionManagePage() {
         if (release.coverFile && !release.targetExistingAlbumId) {
           const cExt =
             release.coverFile.name.split('.').pop()?.toLowerCase() || 'jpg'
+          const coverMime =
+            release.coverFile.type ||
+            (cExt === 'png'
+              ? 'image/png'
+              : cExt === 'webp'
+                ? 'image/webp'
+                : 'image/jpeg')
           presignedBatch.push({
             clientFileId: release.id,
             category: 'ALBUM_COVER' as const,
             resourceId: release.id,
-            mimeType: release.coverFile.type || 'image/jpeg',
+            mimeType: coverMime,
             fileExtension: cExt,
             fileSizeBytes: release.coverFile.size,
           })
         }
       }
 
+      const mimeMap = new Map(
+        presignedBatch.map((item) => [item.clientFileId, item.mimeType]),
+      )
       const { uploads } = await storageApi.getBatchPresignedUrls(presignedBatch)
       const uploadMap = new Map(uploads.map((u) => [u.clientFileId, u]))
 
@@ -896,12 +918,19 @@ function PersonalCollectionManagePage() {
         for (const track of release.tracks) {
           const urlInfo = uploadMap.get(track.id)
           if (urlInfo) {
+            const audioMime = mimeMap.get(track.id) || track.file.type || 'audio/mpeg'
             uploadQueue.push(async () => {
               await storageApi.uploadFileToR2(
                 urlInfo.uploadUrl,
                 track.file,
-                track.file.type,
+                audioMime,
               )
+              if (urlInfo.cleanupToken) {
+                uploadedAudio.push({
+                  storageKey: urlInfo.storageKey,
+                  cleanupToken: urlInfo.cleanupToken,
+                })
+              }
               completedCount++
               setUploadProgress(
                 Math.round((completedCount / totalUploadsCount) * 80),
@@ -912,11 +941,13 @@ function PersonalCollectionManagePage() {
         if (release.coverFile && !release.targetExistingAlbumId) {
           const coverUrlInfo = uploadMap.get(release.id)
           if (coverUrlInfo) {
+            const coverMime =
+              mimeMap.get(release.id) || release.coverFile.type || 'image/jpeg'
             uploadQueue.push(async () => {
               await storageApi.uploadFileToR2(
                 coverUrlInfo.uploadUrl,
                 release.coverFile!,
-                release.coverFile!.type,
+                coverMime,
               )
               completedCount++
               setUploadProgress(
@@ -967,6 +998,10 @@ function PersonalCollectionManagePage() {
           tracks: tracksPayload,
         })
 
+        for (const track of tracksPayload) {
+          if (track.rawAudioKey) committedAudioKeys.add(track.rawAudioKey)
+        }
+
         setUploadProgress(
           85 + Math.round(((i + 1) / releasesToUpload.length) * 15),
         )
@@ -987,6 +1022,19 @@ function PersonalCollectionManagePage() {
         'Music successfully imported into your Personal Collection!',
       )
     } catch (err: any) {
+      const orphanedAudio = uploadedAudio.filter(
+        (item) => !committedAudioKeys.has(item.storageKey),
+      )
+      if (orphanedAudio.length > 0) {
+        await Promise.allSettled(
+          orphanedAudio.map((item) =>
+            storageApi.cleanupUncommittedAudio(
+              item.storageKey,
+              item.cleanupToken,
+            ),
+          ),
+        )
+      }
       console.error('Personal collection import failed:', err)
       setErrorMessage(err.message || 'Failed to complete import')
       setIsUploading(false)

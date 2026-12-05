@@ -17,6 +17,9 @@ function getWsUrl(): string {
   }
   const isSecure = window.location.protocol === "https:";
   const protocol = isSecure ? "wss:" : "ws:";
+  if (import.meta.env.PROD) {
+    return `${protocol}//${window.location.host}/jam/ws`;
+  }
   const host = window.location.hostname || "localhost";
   return `${protocol}//${host}:4001/jam/ws`;
 }
@@ -82,6 +85,10 @@ interface JamStoreState {
 
 let syncInterval: ReturnType<typeof setInterval> | null = null;
 let connectingPromise: Promise<WebSocket> | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempts = 0;
+let intentionalDisconnect = false;
+const MAX_RECONNECT_ATTEMPTS = 5;
 
 export const useJamStore = create<JamStoreState>((set, get) => ({
   ws: null,
@@ -104,6 +111,12 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
   setNeedsGesture: (needsGesture) => set({ needsGesture }),
 
   connect: async () => {
+    intentionalDisconnect = false;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+
     const existingWs = get().ws;
     if (existingWs && existingWs.readyState === WebSocket.OPEN) {
       return existingWs;
@@ -163,6 +176,7 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
             if (data.type === "AUTH_SUCCESS" || data.type === "ROOM_STATE") {
               if (authTimeout) clearTimeout(authTimeout);
               ws.removeEventListener("message", authHandler);
+              reconnectAttempts = 0;
 
               get().syncClock();
               if (syncInterval) clearInterval(syncInterval);
@@ -207,8 +221,35 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
           isConnected: false,
           syncStatus: "disconnected",
         });
-        if (syncInterval) clearInterval(syncInterval);
-        failConnect(new Error(event.reason || "Live Jam connection closed."));
+        if (syncInterval) {
+          clearInterval(syncInterval);
+          syncInterval = null;
+        }
+        if (!settled) {
+          failConnect(new Error(event.reason || "Live Jam connection closed."));
+          return;
+        }
+
+        const roomCode = get().activeRoom?.roomCode;
+        if (
+          !intentionalDisconnect &&
+          roomCode &&
+          reconnectAttempts < MAX_RECONNECT_ATTEMPTS &&
+          !reconnectTimer
+        ) {
+          const delayMs = Math.min(15_000, 1000 * 2 ** reconnectAttempts);
+          reconnectAttempts += 1;
+          set({ syncStatus: "syncing" });
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (intentionalDisconnect) return;
+            const latestRoom = get().activeRoom?.roomCode;
+            if (!latestRoom) return;
+            void get()
+              .joinRoom(latestRoom)
+              .catch(() => {});
+          }, delayMs);
+        }
       };
 
       ws.onmessage = (event) => {
@@ -225,9 +266,18 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
   },
 
   disconnect: () => {
+    intentionalDisconnect = true;
+    reconnectAttempts = 0;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     const ws = get().ws;
     if (ws) ws.close();
-    if (syncInterval) clearInterval(syncInterval);
+    if (syncInterval) {
+      clearInterval(syncInterval);
+      syncInterval = null;
+    }
     set({
       ws: null,
       isConnected: false,
@@ -465,6 +515,11 @@ export const useJamStore = create<JamStoreState>((set, get) => ({
   },
 
   leaveRoom: () => {
+    reconnectAttempts = 0;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     const ws = get().ws;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "ROOM_LEAVE" }));

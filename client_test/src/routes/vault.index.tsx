@@ -425,23 +425,93 @@ function PersonalCollectionExplorePage() {
                 ? `No artists match "${searchQuery}".`
                 : 'No personal artists found in your vault.'}
             </div>
-          ) : (
+          ) : viewMode === 'grid' ? (
             <>
               <MediaGrid maxColumns={6}>
-                {personalReleases.map((release) => (
-                  <VaultReleaseItem
-                    key={release.id}
-                    release={release}
-                    view="grid"
-                    isPlaying={
-                      currentTrack?.albumId === release.id &&
-                      playbackStatus === 'playing'
-                    }
-                    onPlay={() => handlePlayRelease(release)}
-                    onDeleteRequest={setDeleteConfirm}
-                  />
+                {personalArtists.map((artist) => (
+                  <Link
+                    key={artist.id}
+                    to="/artists/$idOrSlug"
+                    params={{ idOrSlug: artist.slug || artist.id }}
+                    className="group flex flex-col p-2.5 rounded-xl hover:bg-muted/70 active:scale-[0.98] transition-all duration-150 select-none text-inherit no-underline"
+                  >
+                    <div className="relative aspect-square w-full mb-2.5 overflow-hidden rounded-full bg-card shadow-sm">
+                      {artist.bannerUrl ? (
+                        <img
+                          src={artist.bannerUrl}
+                          alt={artist.stageName}
+                          loading="lazy"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                      ) : (
+                        <ProceduralCover
+                          size="lg"
+                          title={artist.stageName}
+                          artistName="Vault Artist"
+                          className="w-full h-full rounded-none"
+                        />
+                      )}
+                    </div>
+                    <div className="w-full text-center">
+                      <div
+                        className="font-semibold text-body truncate group-hover:text-primary transition-colors"
+                        title={artist.stageName}
+                      >
+                        {artist.stageName}
+                      </div>
+                      <div className="text-caption text-muted-foreground truncate mt-0.5">
+                        {artist.releaseCount}{' '}
+                        {artist.releaseCount === 1 ? 'release' : 'releases'} ·{' '}
+                        {artist.trackCount}{' '}
+                        {artist.trackCount === 1 ? 'track' : 'tracks'}
+                      </div>
+                    </div>
+                  </Link>
                 ))}
               </MediaGrid>
+              <div ref={loadMoreArtistsRef} className="h-6" />
+            </>
+          ) : (
+            <>
+              <div className="flex flex-col gap-1.5">
+                {personalArtists.map((artist) => (
+                  <Link
+                    key={artist.id}
+                    to="/artists/$idOrSlug"
+                    params={{ idOrSlug: artist.slug || artist.id }}
+                    className="group flex items-center gap-3.5 p-2.5 rounded-xl hover:bg-muted/70 transition-colors select-none text-inherit no-underline"
+                  >
+                    <div className="w-12 h-12 shrink-0 overflow-hidden rounded-full bg-card shadow-xs">
+                      {artist.bannerUrl ? (
+                        <img
+                          src={artist.bannerUrl}
+                          alt={artist.stageName}
+                          loading="lazy"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <ProceduralCover
+                          size="sm"
+                          title={artist.stageName}
+                          artistName="Vault Artist"
+                          className="w-full h-full rounded-none"
+                        />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-body truncate group-hover:text-primary transition-colors">
+                        {artist.stageName}
+                      </div>
+                      <div className="text-caption text-muted-foreground truncate">
+                        {artist.releaseCount}{' '}
+                        {artist.releaseCount === 1 ? 'release' : 'releases'} ·{' '}
+                        {artist.trackCount}{' '}
+                        {artist.trackCount === 1 ? 'track' : 'tracks'}
+                      </div>
+                    </div>
+                  </Link>
+                ))}
+              </div>
               <div ref={loadMoreArtistsRef} className="h-6" />
             </>
           )}

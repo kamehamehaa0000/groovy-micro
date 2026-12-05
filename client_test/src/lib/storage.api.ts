@@ -24,6 +24,7 @@ export interface PresignedBatchResponseItem {
   storageKey: string;
   publicUrl: string | null;
   expiresInSeconds: number;
+  cleanupToken?: string;
 }
 
 export interface BulkImportTrackPayload {
@@ -413,6 +414,16 @@ export const storageApi = {
       };
 
       xhr.send(file);
+    });
+  },
+
+  async cleanupUncommittedAudio(
+    storageKey: string,
+    cleanupToken: string
+  ): Promise<void> {
+    await apiFetch<{ success: boolean }>("/api/v1/storage/uncommitted-audio", {
+      method: "DELETE",
+      body: JSON.stringify({ storageKey, cleanupToken }),
     });
   },
 

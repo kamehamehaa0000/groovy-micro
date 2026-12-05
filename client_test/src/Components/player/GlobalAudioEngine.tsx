@@ -5,6 +5,7 @@ import { useConnectStore, selectIsRemote } from "../../stores/connect.store";
 import { useJamStore } from "../../stores/jam.store";
 import { useEntitlementsStore } from "../../stores/entitlements.store";
 import { useAuthStore } from "../../stores/auth.store";
+import { ApiError } from "../../lib/api";
 import { playerApi } from "../../lib/player.api";
 import { playbackClock } from "../../lib/playbackClock";
 import { getDeviceInfo, getInstanceId, isAudioUnlocked, markAudioUnlocked } from "../../lib/device";
@@ -57,7 +58,8 @@ export function GlobalAudioEngine() {
   // rather than read on demand so the effects below re-run the moment the role
   // flips — that is what makes a handed-over Remote stop, and a pulled device
   // start, without a remount (design doc rule B2).
-  const isRemote = useConnectStore((s) => selectIsRemote(s));
+  const isInJam = useJamStore((s) => !!s.activeRoom);
+  const isRemote = useConnectStore((s) => selectIsRemote(s)) && !isInJam;
 
   // Fallback and recovery tracking refs
   const isFallingBackRef = useRef<boolean>(false);
@@ -244,12 +246,16 @@ export function GlobalAudioEngine() {
             quality = res.quality || "standard";
           }
         } catch (err: any) {
-          // If server explicitly returned 401/403 or access denied, do NOT fall back to audio
-          const status = err?.status || err?.response?.status;
+          // If server explicitly returned 401/403/404 or access denied, do NOT fall back to audio
+          const status =
+            err instanceof ApiError
+              ? err.statusCode
+              : err?.statusCode ?? err?.status ?? err?.response?.status;
           const msg = (err?.message || "").toLowerCase();
           if (
             status === 401 ||
             status === 403 ||
+            status === 404 ||
             msg.includes("forbidden") ||
             msg.includes("unauthorized") ||
             msg.includes("denied") ||

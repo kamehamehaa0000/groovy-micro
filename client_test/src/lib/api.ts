@@ -56,6 +56,14 @@ export async function apiFetch<T = any>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
+  return apiFetchInternal<T>(endpoint, options, false);
+}
+
+async function apiFetchInternal<T = any>(
+  endpoint: string,
+  options: RequestInit = {},
+  hasRetried = false
+): Promise<T> {
   const headers = new Headers(options.headers || {});
 
   // If initial auth verification is in flight, await it first before sending request
@@ -97,9 +105,10 @@ export async function apiFetch<T = any>(
 
   const response = await fetch(endpoint, config);
 
-  // If 401 Unauthorized and not already refreshing / logging in
+  // If 401 Unauthorized and not already retried / refreshing / logging in
   if (
     response.status === 401 &&
+    !hasRetried &&
     !endpoint.includes("/auth/login") &&
     !endpoint.includes("/auth/register") &&
     !endpoint.includes("/auth/refresh")
@@ -110,7 +119,7 @@ export async function apiFetch<T = any>(
         failedQueue.push({
           resolve: (newToken) => {
             headers.set("Authorization", `Bearer ${newToken}`);
-            resolve(apiFetch<T>(endpoint, { ...options, headers }));
+            resolve(apiFetchInternal<T>(endpoint, { ...options, headers }, true));
           },
           reject,
         });
@@ -132,9 +141,9 @@ export async function apiFetch<T = any>(
 
         processQueue(null, newAccessToken);
 
-        // Retry original request with fresh token
+        // Retry original request at most once with the fresh token
         headers.set("Authorization", `Bearer ${newAccessToken}`);
-        return await apiFetch<T>(endpoint, { ...options, headers });
+        return await apiFetchInternal<T>(endpoint, { ...options, headers }, true);
       } else {
         // Refresh failed -> session expired or revoked
         if (useAuthStore.getState().isAuthenticated) {
