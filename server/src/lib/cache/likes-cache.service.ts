@@ -313,6 +313,7 @@ export class LikesCacheService {
       id: songId,
       albumId: song.albumId,
     });
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       liked,
@@ -450,6 +451,7 @@ export class LikesCacheService {
     if (!result.liked) {
       await removePinForUser(userId, "ALBUM", albumId);
     }
+    await cacheManager.invalidateUserLibrary(userId);
 
     return result;
   }

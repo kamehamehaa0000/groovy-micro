@@ -246,6 +246,8 @@ function StudioNewReleasePage() {
         setReleaseCoverPreview(
           parsed.coverPreviewUrl || URL.createObjectURL(parsed.coverFile),
         )
+      } else if (parsed.coverPreviewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(parsed.coverPreviewUrl)
       }
 
       const { storageKey, publicUrl, durationSeconds, cleanupToken } =
@@ -441,14 +443,23 @@ function StudioNewReleasePage() {
         }
       }
 
-      if (!releaseCoverFile && !releaseCoverUrl) {
-        const coverCandidate = uniqueParsedList.find((t) => t.coverFile)
-        if (coverCandidate?.coverFile) {
-          setReleaseCoverFile(coverCandidate.coverFile)
-          setReleaseCoverPreview(
-            coverCandidate.coverPreviewUrl ||
-              URL.createObjectURL(coverCandidate.coverFile),
-          )
+      const usedCoverCandidate =
+        !releaseCoverFile && !releaseCoverUrl
+          ? uniqueParsedList.find((t) => t.coverFile)
+          : undefined
+      if (usedCoverCandidate?.coverFile) {
+        setReleaseCoverFile(usedCoverCandidate.coverFile)
+        setReleaseCoverPreview(
+          usedCoverCandidate.coverPreviewUrl ||
+            URL.createObjectURL(usedCoverCandidate.coverFile),
+        )
+      }
+      for (const parsed of uniqueParsedList) {
+        if (
+          parsed !== usedCoverCandidate &&
+          parsed.coverPreviewUrl?.startsWith('blob:')
+        ) {
+          URL.revokeObjectURL(parsed.coverPreviewUrl)
         }
       }
 
@@ -531,6 +542,8 @@ function StudioNewReleasePage() {
         setReleaseCoverPreview(
           parsed.coverPreviewUrl || URL.createObjectURL(parsed.coverFile),
         )
+      } else if (parsed.coverPreviewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(parsed.coverPreviewUrl)
       }
 
       const { storageKey, publicUrl, durationSeconds, cleanupToken } =

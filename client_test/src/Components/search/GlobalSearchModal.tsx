@@ -34,8 +34,11 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
   const [isSearching, setIsSearching] = useState(false)
   const [queuedSongId, setQueuedSongId] = useState<string | null>(null)
 
-  const { currentTrack, playbackStatus, playTrack, togglePlay, addToQueue } =
-    usePlayerStore()
+  const currentTrack = usePlayerStore((s) => s.currentTrack)
+  const playbackStatus = usePlayerStore((s) => s.playbackStatus)
+  const playTrack = usePlayerStore((s) => s.playTrack)
+  const togglePlay = usePlayerStore((s) => s.togglePlay)
+  const addToQueue = usePlayerStore((s) => s.addToQueue)
 
   // Focus input on open
   useEffect(() => {

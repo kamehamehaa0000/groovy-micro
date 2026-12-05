@@ -112,8 +112,12 @@ export const Route = createRootRouteWithContext<RouterContext>()({
 })
 
 function RootComponent() {
-  const { user, isAuthenticated, checkAuth, logout } = useAuthStore()
-  const { theme, toggleTheme } = useThemeStore()
+  const user = useAuthStore((s) => s.user)
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const checkAuth = useAuthStore((s) => s.checkAuth)
+  const logout = useAuthStore((s) => s.logout)
+  const theme = useThemeStore((s) => s.theme)
+  const toggleTheme = useThemeStore((s) => s.toggleTheme)
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(false)
   const [rightActionDrawerOpen, setRightActionDrawerOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)

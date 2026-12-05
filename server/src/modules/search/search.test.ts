@@ -9,6 +9,7 @@ import {
   outboxEvents,
 } from "../../db/schema";
 import { eq } from "drizzle-orm";
+import { cacheKeys } from "../../lib/cache/keys";
 
 async function runTests() {
   console.log("🧪 Starting Unified Global Search Integration Tests...\n");
@@ -295,9 +296,32 @@ async function runTests() {
     }
     console.log("   ✅ Status 200 OK: Artist found via release genre matching\n");
 
+    // 13. Bounded Search Cache Check (Option A: cache non-empty global hits, skip 0-hit typos)
+    console.log("1️⃣3️⃣ Testing Bounded Global Search Cache...");
+    const synthCacheKey = cacheKeys.search.global("artists", 5, "synthwave");
+    const synthTtl = await redis.ttl(synthCacheKey);
+    if (synthTtl <= 0 || synthTtl > 45) {
+      throw new Error(`Expected bounded global search TTL in (0, 45], got ${synthTtl}`);
+    }
+    const zeroHitQuery = `nomatch_xyz_${timestamp}_zzz`;
+    const zeroHitRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/search?q=${zeroHitQuery}&type=all`,
+    });
+    if (zeroHitRes.statusCode !== 200) {
+      throw new Error(`Zero-hit search failed: ${zeroHitRes.statusCode}`);
+    }
+    const zeroCacheKey = cacheKeys.search.global("all", 5, zeroHitQuery);
+    const zeroCached = await redis.exists(zeroCacheKey);
+    if (zeroCached !== 0) {
+      throw new Error(`Zero-hit query should not be cached in Redis, found key ${zeroCacheKey}`);
+    }
+    console.log(`   ✅ Non-empty search cached (TTL=${synthTtl}s); 0-hit typo skipped Redis\n`);
+
     console.log("🎉 ALL UNIFIED GLOBAL SEARCH INTEGRATION TESTS PASSED! 🚀");
   } finally {
     console.log("🧹 Cleaning up search test records...");
+    await redis.del(cacheKeys.search.global("artists", 5, "synthwave"));
     if (playlistId) {
       await db.delete(playlists).where(eq(playlists.id, playlistId));
     }

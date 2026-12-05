@@ -993,6 +993,8 @@ export class StorageService {
       }),
     )
 
+    await cacheManager.invalidateUserLibrary(userId)
+
     return result
   }
 
@@ -1288,6 +1290,7 @@ export class StorageService {
       await cacheManager.invalidate(cacheKeys.catalog.artist(song.artistId))
     }
     await playlistsCacheService.invalidatePlaylistsForSongs([songId])
+    await cacheManager.invalidateUserLibrary(userId)
 
     return { success: true, message: 'Song removed from personal collection' }
   }
@@ -1357,6 +1360,7 @@ export class StorageService {
       await playlistsCacheService.invalidatePlaylistsForSongs(albumSongs.map((t) => t.id))
     }
     await cacheManager.invalidateRecommendationsForUser(userId)
+    await cacheManager.invalidateUserLibrary(userId)
 
     return {
       success: true,
@@ -1512,6 +1516,7 @@ export class StorageService {
     }
     await playlistsCacheService.invalidatePlaylistsForSongs([songId])
     await cacheManager.invalidateRecommendationsForUser(userId)
+    await cacheManager.invalidateUserLibrary(userId)
 
     return { success: true, message: 'Song restored to personal collection' }
   }
@@ -1629,6 +1634,7 @@ export class StorageService {
       await playlistsCacheService.invalidatePlaylistsForSongs(trashedTracks.map((t) => t.id))
     }
     await cacheManager.invalidateRecommendationsForUser(userId)
+    await cacheManager.invalidateUserLibrary(userId)
 
     return {
       success: true,

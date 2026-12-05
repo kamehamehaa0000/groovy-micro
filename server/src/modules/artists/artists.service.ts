@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { eq, sql, and, or, ilike, desc, asc, count, isNull, gte, lte } from "drizzle-orm";
 import { db } from "../../db";
+import { redis } from "../../db/redis";
 import { artistProfiles, artistFollowers, users, albums } from "../../db/schema";
 import type {
   CreateArtistInput,
@@ -9,12 +11,20 @@ import type {
   SearchArtistsQuery,
   AdminListArtistsQuery,
 } from "./artists.schemas";
-import { cacheManager, cacheKeys, followsCacheService } from "../../lib/cache";
+import {
+  cacheManager,
+  cacheKeys,
+  followsCacheService,
+  likesCacheService,
+} from "../../lib/cache";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const SELF_ARTIST_TTL_SEC = 300; // 5 minutes
+const STAMPEDE_BACKOFF_MS = [35, 60, 100];
+const RELEASE_LOCK_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 /**
  * Normalizes text into a clean, URL-safe slug.
@@ -160,96 +170,184 @@ export class ArtistsService {
       ? cacheKeys.catalog.artist(idOrSlug)
       : cacheKeys.catalog.artistSlug(idOrSlug);
 
-    // 1. Check Redis cache first
-    const cached = await cacheManager.get<any>(cacheKey);
-    if (cached) {
-      if (cached.scope === "PERSONAL") {
-        // Invalidate any personal profile mistakenly in public cache
-        await cacheManager.invalidate(cacheKey);
-      } else {
-        const isFollowing = currentUserId
-          ? await followsCacheService.isFollowingArtist(currentUserId, cached.id)
-          : false;
-        return {
-          ...cached,
-          isFollowing,
-        };
+    // 1. Check Redis cache first (with stampede mutex for global artists)
+    let cached = await cacheManager.get<any>(cacheKey);
+    const lockKey = `lock:${cacheKey}`;
+    const lockToken = randomUUID();
+    let lockAcquired = false;
+
+    if (!cached) {
+      try {
+        lockAcquired =
+          (await redis.set(lockKey, lockToken, "EX", 10, "NX")) === "OK";
+      } catch {
+        // Proceed without lock on transient Redis error
+      }
+
+      if (!lockAcquired) {
+        for (const waitMs of STAMPEDE_BACKOFF_MS) {
+          await new Promise((r) => setTimeout(r, waitMs));
+          cached = await cacheManager.get<any>(cacheKey);
+          if (cached) break;
+        }
       }
     }
 
-    // 2. Fetch from DB
-    const [artist] = await db
-      .select({
-        id: artistProfiles.id,
-        userId: artistProfiles.userId,
-        ownerUserId: artistProfiles.ownerUserId,
-        scope: artistProfiles.scope,
-        stageName: artistProfiles.stageName,
-        slug: artistProfiles.slug,
-        bio: artistProfiles.bio,
-        country: artistProfiles.country,
-        state: artistProfiles.state,
-        city: artistProfiles.city,
-        bannerUrl: artistProfiles.bannerUrl,
-        avatarUrl: artistProfiles.avatarUrl,
-        verified: artistProfiles.verified,
-        monthlyListeners: artistProfiles.monthlyListeners,
-        socialLinks: artistProfiles.socialLinks,
-        pinnedReleaseId: artistProfiles.pinnedReleaseId,
-        pinnedComment: artistProfiles.pinnedComment,
-        createdAt: artistProfiles.createdAt,
-        updatedAt: artistProfiles.updatedAt,
-      })
-      .from(artistProfiles)
-      .where(
-        isUUID
-          ? eq(artistProfiles.id, idOrSlug)
-          : eq(artistProfiles.slug, idOrSlug)
-      )
-      .limit(1);
+    try {
+      if (cached) {
+        if (cached.scope === "PERSONAL") {
+          // Invalidate any personal profile mistakenly in public cache
+          await cacheManager.invalidate(cacheKey);
+        } else {
+          const isFollowing = currentUserId
+            ? await followsCacheService.isFollowingArtist(currentUserId, cached.id)
+            : false;
+          return {
+            ...cached,
+            isFollowing,
+          };
+        }
+      }
 
-    if (!artist) {
-      return null;
-    }
+      // 2. Fetch from DB
+      const [artist] = await db
+        .select({
+          id: artistProfiles.id,
+          userId: artistProfiles.userId,
+          ownerUserId: artistProfiles.ownerUserId,
+          scope: artistProfiles.scope,
+          stageName: artistProfiles.stageName,
+          slug: artistProfiles.slug,
+          bio: artistProfiles.bio,
+          country: artistProfiles.country,
+          state: artistProfiles.state,
+          city: artistProfiles.city,
+          bannerUrl: artistProfiles.bannerUrl,
+          avatarUrl: artistProfiles.avatarUrl,
+          verified: artistProfiles.verified,
+          monthlyListeners: artistProfiles.monthlyListeners,
+          socialLinks: artistProfiles.socialLinks,
+          pinnedReleaseId: artistProfiles.pinnedReleaseId,
+          pinnedComment: artistProfiles.pinnedComment,
+          createdAt: artistProfiles.createdAt,
+          updatedAt: artistProfiles.updatedAt,
+        })
+        .from(artistProfiles)
+        .where(
+          isUUID
+            ? eq(artistProfiles.id, idOrSlug)
+            : eq(artistProfiles.slug, idOrSlug)
+        )
+        .limit(1);
 
-    // 3. Privacy boundary: Personal sandboxed artists can ONLY be viewed by their owner
-    if (artist.scope === "PERSONAL") {
-      if (!currentUserId || artist.ownerUserId !== currentUserId) {
+      if (!artist) {
         return null;
       }
-      return {
+
+      // 3. Privacy boundary: Personal sandboxed artists can ONLY be viewed by their owner
+      if (artist.scope === "PERSONAL") {
+        if (!currentUserId || artist.ownerUserId !== currentUserId) {
+          return null;
+        }
+        return {
+          ...artist,
+          followersCount: 0,
+          isFollowing: false,
+        };
+      }
+
+      // 4. Global artist: enrich with follower count and cache
+      const [followerCountRes] = await db
+        .select({ total: count() })
+        .from(artistFollowers)
+        .where(eq(artistFollowers.artistId, artist.id));
+
+      const result = {
         ...artist,
-        followersCount: 0,
-        isFollowing: false,
+        followersCount: followerCountRes?.total ?? 0,
+      };
+
+      // Cache ONLY global artists in Redis
+      await cacheManager.set(cacheKey, result, 600);
+      if (isUUID && artist.slug) {
+        await cacheManager.set(cacheKeys.catalog.artistSlug(artist.slug), result, 600);
+      } else if (!isUUID && artist.id) {
+        await cacheManager.set(cacheKeys.catalog.artist(artist.id), result, 600);
+      }
+
+      const isFollowing = currentUserId
+        ? await followsCacheService.isFollowingArtist(currentUserId, result.id)
+        : false;
+
+      return {
+        ...result,
+        isFollowing,
+      };
+    } finally {
+      if (lockAcquired) {
+        await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken).catch(() => {});
+      }
+    }
+  }
+
+  private async hydrateOverviewForViewer(
+    publicCore: { profile: any; discography: any; similarArtists: any[] },
+    currentUserId: string | undefined,
+    catalogService?: any
+  ) {
+    if (!currentUserId) {
+      return {
+        profile: { ...publicCore.profile, isFollowing: false },
+        discography: publicCore.discography,
+        similarArtists: publicCore.similarArtists,
       };
     }
 
-    // 4. Global artist: enrich with follower count and cache
-    const [followerCountRes] = await db
-      .select({ total: count() })
-      .from(artistFollowers)
-      .where(eq(artistFollowers.artistId, artist.id));
-
-    const result = {
-      ...artist,
-      followersCount: followerCountRes?.total ?? 0,
-    };
-
-    // Cache ONLY global artists in Redis
-    await cacheManager.set(cacheKey, result, 600);
-    if (isUUID && artist.slug) {
-      await cacheManager.set(cacheKeys.catalog.artistSlug(artist.slug), result, 600);
-    } else if (!isUUID && artist.id) {
-      await cacheManager.set(cacheKeys.catalog.artist(artist.id), result, 600);
+    const isOwner = publicCore.profile.userId === currentUserId;
+    if (isOwner && catalogService) {
+      const [isFollowing, ownerDiscography] = await Promise.all([
+        followsCacheService.isFollowingArtist(currentUserId, publicCore.profile.id),
+        catalogService.getArtistDiscography(publicCore.profile.id, currentUserId),
+      ]);
+      return {
+        profile: { ...publicCore.profile, isFollowing },
+        discography: ownerDiscography ?? publicCore.discography,
+        similarArtists: publicCore.similarArtists,
+      };
     }
 
-    const isFollowing = currentUserId
-      ? await followsCacheService.isFollowingArtist(currentUserId, result.id)
-      : false;
+    const [isFollowing, likedSongIds, inYourCollection] = await Promise.all([
+      followsCacheService.isFollowingArtist(currentUserId, publicCore.profile.id),
+      likesCacheService.getUserLikedSongIds(currentUserId),
+      catalogService?.getArtistPersonalCollectionMatches
+        ? catalogService.getArtistPersonalCollectionMatches(
+            publicCore.profile.id,
+            publicCore.profile.stageName,
+            currentUserId
+          )
+        : Promise.resolve([]),
+    ]);
+
+    const discography = publicCore.discography
+      ? {
+          ...publicCore.discography,
+          topTracks: Array.isArray(publicCore.discography.topTracks)
+            ? publicCore.discography.topTracks.map((t: any) => ({
+                ...t,
+                isLiked: likedSongIds.has(t.id),
+              }))
+            : [],
+          inYourCollection,
+        }
+      : publicCore.discography;
 
     return {
-      ...result,
-      isFollowing,
+      profile: {
+        ...publicCore.profile,
+        isFollowing,
+      },
+      discography,
+      similarArtists: publicCore.similarArtists,
     };
   }
 
@@ -268,90 +366,124 @@ export class ArtistsService {
       ? cacheKeys.catalog.artistOverview(idOrSlug)
       : cacheKeys.catalog.artistOverviewSlug(idOrSlug);
 
-    // 1. Check Redis cache first for the public core
-    const publicCached = await cacheManager.get<{
+    // 1. Check Redis cache first for the public core (with single-flight stampede lock)
+    let publicCached = await cacheManager.get<{
       profile: any;
       discography: any;
       similarArtists: any[];
     }>(cacheKey);
+    const lockKey = `lock:${cacheKey}`;
+    const lockToken = randomUUID();
+    let lockAcquired = false;
 
-    if (publicCached) {
-      if (publicCached.profile.scope === "PERSONAL") {
-        if (!currentUserId || publicCached.profile.ownerUserId !== currentUserId) {
-          await cacheManager.invalidate(cacheKey);
-          return null;
+    if (!publicCached) {
+      try {
+        lockAcquired =
+          (await redis.set(lockKey, lockToken, "EX", 10, "NX")) === "OK";
+      } catch {
+        // Proceed without lock on transient Redis error
+      }
+
+      if (!lockAcquired) {
+        for (const waitMs of STAMPEDE_BACKOFF_MS) {
+          await new Promise((r) => setTimeout(r, waitMs));
+          publicCached = await cacheManager.get<{
+            profile: any;
+            discography: any;
+            similarArtists: any[];
+          }>(cacheKey);
+          if (publicCached) break;
+        }
+      }
+    }
+
+    try {
+      if (publicCached) {
+        if (publicCached.profile.scope === "PERSONAL") {
+          if (!currentUserId || publicCached.profile.ownerUserId !== currentUserId) {
+            await cacheManager.invalidate(cacheKey);
+            return null;
+          }
+        } else {
+          return this.hydrateOverviewForViewer(
+            publicCached,
+            currentUserId,
+            catalogService
+          );
         }
       }
 
-      // Layer viewer personalization
-      const isFollowing = currentUserId
-        ? await followsCacheService.isFollowingArtist(currentUserId, publicCached.profile.id)
-        : false;
-
-      // Personalize discography if authenticated
-      let personalizedDiscography = publicCached.discography;
-      if (currentUserId && catalogService) {
-        personalizedDiscography = await catalogService.getArtistDiscography(
-          publicCached.profile.id,
-          currentUserId
-        );
+      // 2. Cache miss: Fetch artist profile first
+      const profile = await this.getArtistByIdOrSlug(idOrSlug, currentUserId);
+      if (!profile) {
+        return null;
       }
 
-      return {
-        profile: {
-          ...publicCached.profile,
-          isFollowing,
-        },
-        discography: personalizedDiscography,
-        similarArtists: publicCached.similarArtists,
-      };
-    }
+      // 3. Concurrently fetch public discography + similar artists for shared cache
+      const [publicDiscography, similarResult] = await Promise.all([
+        catalogService
+          ? catalogService.getArtistDiscography(
+              profile.id,
+              profile.scope === "PERSONAL" ? currentUserId : undefined
+            )
+          : Promise.resolve(null),
+        recommendationsService
+          ? recommendationsService.getSimilarArtistsForArtist(profile.id, 8)
+          : Promise.resolve(null),
+      ]);
 
-    // 2. Cache miss: Fetch artist profile first
-    const profile = await this.getArtistByIdOrSlug(idOrSlug, currentUserId);
-    if (!profile) {
-      return null;
-    }
+      const similarArtists = similarResult?.artists || [];
 
-    // 3. Concurrently fetch discography and similar artists using the resolved artist ID
-    const [discography, similarResult] = await Promise.all([
-      catalogService
-        ? catalogService.getArtistDiscography(profile.id, currentUserId)
-        : Promise.resolve(null),
-      recommendationsService
-        ? recommendationsService.getSimilarArtistsForArtist(profile.id, 8)
-        : Promise.resolve(null),
-    ]);
+      if (profile.scope === "PERSONAL") {
+        return {
+          profile,
+          discography: publicDiscography,
+          similarArtists,
+        };
+      }
 
-    const similarArtists = similarResult?.artists || [];
-
-    // 4. Cache public core in Redis if GLOBAL artist (600s TTL)
-    if (profile.scope === "GLOBAL" && discography) {
+      // 4. Cache public core in Redis if GLOBAL artist (600s TTL)
       const publicCore = {
         profile: {
           ...profile,
           isFollowing: false,
         },
-        discography: {
-          ...discography,
-          inYourCollection: [],
-        },
+        discography: publicDiscography
+          ? {
+              ...publicDiscography,
+              inYourCollection: [],
+            }
+          : null,
         similarArtists,
       };
 
-      await cacheManager.set(cacheKey, publicCore, 600);
-      if (isUUID && profile.slug) {
-        await cacheManager.set(cacheKeys.catalog.artistOverviewSlug(profile.slug), publicCore, 600);
-      } else if (!isUUID && profile.id) {
-        await cacheManager.set(cacheKeys.catalog.artistOverview(profile.id), publicCore, 600);
+      if (publicDiscography) {
+        await cacheManager.set(cacheKey, publicCore, 600);
+        if (isUUID && profile.slug) {
+          await cacheManager.set(
+            cacheKeys.catalog.artistOverviewSlug(profile.slug),
+            publicCore,
+            600
+          );
+        } else if (!isUUID && profile.id) {
+          await cacheManager.set(
+            cacheKeys.catalog.artistOverview(profile.id),
+            publicCore,
+            600
+          );
+        }
+      }
+
+      return this.hydrateOverviewForViewer(
+        publicCore,
+        currentUserId,
+        catalogService
+      );
+    } finally {
+      if (lockAcquired) {
+        await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken).catch(() => {});
       }
     }
-
-    return {
-      profile,
-      discography,
-      similarArtists,
-    };
   }
 
   /**
@@ -716,6 +848,18 @@ export class ArtistsService {
     // 2. Determine sort ordering
     const defaultDirection = query.sort === "name" ? "asc" : "desc";
     const isAsc = (query.order ?? defaultDirection) === "asc";
+    const followerCountsSub =
+      query.sort === "followers"
+        ? db
+            .select({
+              artistId: artistFollowers.artistId,
+              followersCount: sql<number>`count(*)::int`.as("followers_count"),
+            })
+            .from(artistFollowers)
+            .groupBy(artistFollowers.artistId)
+            .as("follower_counts")
+        : null;
+
     let orderByClause;
     if (query.sort === "name") {
       orderByClause = isAsc
@@ -725,8 +869,8 @@ export class ArtistsService {
       orderByClause = isAsc
         ? [asc(artistProfiles.createdAt), asc(artistProfiles.id)]
         : [desc(artistProfiles.createdAt), desc(artistProfiles.id)];
-    } else if (query.sort === "followers") {
-      const followersCountExpr = sql<number>`(SELECT COUNT(*) FROM artist_followers WHERE artist_followers.artist_id = ${artistProfiles.id})`;
+    } else if (query.sort === "followers" && followerCountsSub) {
+      const followersCountExpr = sql<number>`COALESCE(${followerCountsSub.followersCount}, 0)`;
       orderByClause = isAsc
         ? [
             asc(followersCountExpr),
@@ -752,26 +896,34 @@ export class ArtistsService {
     }
 
     // Count and page rows are independent; run them together.
+    const rowsQuery = db
+      .select({
+        id: artistProfiles.id,
+        userId: artistProfiles.userId,
+        stageName: artistProfiles.stageName,
+        slug: artistProfiles.slug,
+        bannerUrl: artistProfiles.bannerUrl,
+        avatarUrl: artistProfiles.avatarUrl,
+        verified: artistProfiles.verified,
+        monthlyListeners: artistProfiles.monthlyListeners,
+        scope: artistProfiles.scope,
+        ownerUserId: artistProfiles.ownerUserId,
+        createdAt: artistProfiles.createdAt,
+      })
+      .from(artistProfiles);
+
     const [totalRes, rows] = await Promise.all([
       db
         .select({ total: count() })
         .from(artistProfiles)
         .where(whereClause),
-      db
-        .select({
-          id: artistProfiles.id,
-          userId: artistProfiles.userId,
-          stageName: artistProfiles.stageName,
-          slug: artistProfiles.slug,
-          bannerUrl: artistProfiles.bannerUrl,
-          avatarUrl: artistProfiles.avatarUrl,
-          verified: artistProfiles.verified,
-          monthlyListeners: artistProfiles.monthlyListeners,
-          scope: artistProfiles.scope,
-          ownerUserId: artistProfiles.ownerUserId,
-          createdAt: artistProfiles.createdAt,
-        })
-        .from(artistProfiles)
+      (followerCountsSub
+        ? rowsQuery.leftJoin(
+            followerCountsSub,
+            eq(followerCountsSub.artistId, artistProfiles.id)
+          )
+        : rowsQuery
+      )
         .where(whereClause)
         .orderBy(...orderByClause)
         .limit(limit)

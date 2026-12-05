@@ -145,7 +145,7 @@ export const SongRow = memo(function SongRow({
 
   const likedSongIds = useLikesStore((s) => s.likedSongIds)
   const toggleSongLike = useLikesStore((s) => s.toggleSongLike)
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
 
   const isCurrentLoaded = currentTrack?.id === track.id
   const isCurrentPlaying =

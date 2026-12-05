@@ -280,6 +280,15 @@ export const cacheKeys = {
   users: {
     lockerSearchPref: (userId: string) =>
       `groovy:user:${userId}:locker_search_pref`,
+    publicProfile: (userId: string) =>
+      `groovy:user:${userId}:public_profile`,
+  },
+  library: {
+    me: (userId: string) => `groovy:library:me:${userId}`,
+  },
+  search: {
+    global: (type: string, limit: number, normalizedQuery: string) =>
+      `groovy:search:global:${type}:l${limit}:${normalizedQuery}`,
   },
   notifications: {
     unread: (userId: string) => `groovy:notifications:unread:${userId}`,

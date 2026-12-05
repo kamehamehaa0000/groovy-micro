@@ -797,6 +797,55 @@ async function runTests() {
     }
     console.log("   ✅ IDOR Protection: User blocked from adding another user's personal cut");
 
+    // -------------------------------------------------------------------------
+    // 12. BATCH C2: BATCHED DIRECTORY (sort=tracks), USER PAGINATION & SLICE
+    // -------------------------------------------------------------------------
+    console.log("\n1️⃣2️⃣ Testing Batched Playlist Directory (sort=tracks), Pagination & Track Slicing...");
+    const sortTracksRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/playlists?sort=tracks&order=desc&page=1&limit=10",
+    });
+    if (sortTracksRes.statusCode !== 200) {
+      throw new Error(`GET /playlists?sort=tracks failed: ${sortTracksRes.statusCode}: ${sortTracksRes.body}`);
+    }
+    const sortTracksBody = sortTracksRes.json();
+    if (!Array.isArray(sortTracksBody.data)) {
+      throw new Error("Expected array data from GET /playlists?sort=tracks");
+    }
+    for (let i = 0; i < sortTracksBody.data.length - 1; i++) {
+      if (sortTracksBody.data[i].tracksCount < sortTracksBody.data[i + 1].tracksCount) {
+        throw new Error(`Playlists not sorted by tracksCount desc: ${sortTracksBody.data[i].tracksCount} < ${sortTracksBody.data[i + 1].tracksCount}`);
+      }
+    }
+
+    const myPagedRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/playlists/me?page=1&limit=1",
+      headers: { authorization: `Bearer ${curator.tokens.accessToken}` },
+    });
+    if (myPagedRes.statusCode !== 200 || myPagedRes.json().playlists.length > 1) {
+      throw new Error(`Expected <= 1 playlist for /playlists/me?limit=1, got ${myPagedRes.body}`);
+    }
+
+    const savedPagedRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/playlists/saved?page=1&limit=1",
+      headers: { authorization: `Bearer ${curator.tokens.accessToken}` },
+    });
+    if (savedPagedRes.statusCode !== 200 || savedPagedRes.json().playlists.length > 1) {
+      throw new Error(`Expected <= 1 playlist for /playlists/saved?limit=1, got ${savedPagedRes.body}`);
+    }
+
+    const slicedDetailRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/playlists/${createdPlaylist.id}?offset=0&limit=1`,
+      headers: { authorization: `Bearer ${curator.tokens.accessToken}` },
+    });
+    if (slicedDetailRes.statusCode !== 200 || slicedDetailRes.json().tracks.length > 1) {
+      throw new Error(`Expected <= 1 track for /playlists/:id?offset=0&limit=1, got ${slicedDetailRes.body}`);
+    }
+    console.log("   ✅ sort=tracks batched directory, /me & /saved pagination, and /:id track slicing verified\n");
+
     console.log("\n🎉 ALL PLAYLISTS & SOCIAL TESTS PASSED SUCCESSFULLY! 🚀\n");
   } finally {
     // Cleanup test users, outbox events, redis sets, and cascade

@@ -170,7 +170,7 @@ function ProfileComponent() {
   const artistProfileQuery = useQuery({
     queryKey: ['artist-profile', 'mine'],
     queryFn: () => artistsApi.getMyProfile(),
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && isArtistAccount(user),
     retry: false,
   })
 

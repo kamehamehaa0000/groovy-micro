@@ -726,9 +726,20 @@ export function GlobalAudioEngine() {
   }, [currentTime, currentTrack, playbackStatus, isRemote]);
 
   // 7. Live Jam 3-Tier Adaptive Drift Corrector Loop for Listeners
+  const jamRoomCode = useJamStore((s) => s.activeRoom?.roomCode ?? null);
+  const jamIsHost = useJamStore((s) => s.isHost);
+  const jamPlaybackState = useJamStore((s) => s.activeRoom?.playbackState ?? null);
+
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+
+    if (!jamRoomCode || jamIsHost || jamPlaybackState !== "PLAYING") {
+      if (audio.playbackRate !== 1.0) {
+        audio.playbackRate = 1.0;
+      }
+      return;
+    }
 
     const interval = setInterval(() => {
       const { activeRoom, isHost, clockOffsetMs, setSyncStatus } = useJamStore.getState();
@@ -764,7 +775,7 @@ export function GlobalAudioEngine() {
     }, 400);
 
     return () => clearInterval(interval);
-  }, []);
+  }, [jamRoomCode, jamIsHost, jamPlaybackState]);
 
   // Cleanup on unmount
   useEffect(() => {

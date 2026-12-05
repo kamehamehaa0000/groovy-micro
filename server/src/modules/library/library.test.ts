@@ -6,12 +6,15 @@ import {
   userLibraryPins,
   artistProfiles,
   albums,
+  songs,
+  playlistSongs,
 } from "../../db/schema";
 import { eq, and, inArray } from "drizzle-orm";
 import { AuthService } from "../auth/auth.service";
 import { MAX_LIBRARY_PINS } from "./library.service";
 import { PlaylistsService } from "../playlists/playlists.service";
 import {
+  cacheKeys,
   playlistsCacheService,
   followsCacheService,
   likesCacheService,
@@ -386,20 +389,92 @@ async function runLibraryTests() {
     }
     console.log("   ✅ Unliking an album removed its pin\n");
 
+    // 10. Batch C2 checks: /library/me 60s Redis cache, pin invalidation, & soft-deleted song count exclusion
+    console.log("🔟 Testing /library/me cache, invalidation & soft-delete tracksCount exclusion...");
+    const [freshPlaylist] = await db
+      .insert(playlists)
+      .values({
+        ownerId: user.id,
+        title: "Alice Cache Test Playlist",
+        visibility: "PUBLIC",
+      })
+      .returning();
+    const [activeSong] = await db
+      .insert(songs)
+      .values({
+        artistId: pinArtist.id,
+        title: "Active Playlist Cut",
+        slug: `active-cut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        durationSeconds: 180,
+      })
+      .returning();
+    const [deletedSong] = await db
+      .insert(songs)
+      .values({
+        artistId: pinArtist.id,
+        title: "Deleted Playlist Cut",
+        slug: `deleted-cut-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        durationSeconds: 180,
+        deletedAt: new Date(),
+      })
+      .returning();
+    await db.insert(playlistSongs).values([
+      { playlistId: freshPlaylist.id, songId: activeSong.id, addedByUserId: user.id, position: 0 },
+      { playlistId: freshPlaylist.id, songId: deletedSong.id, addedByUserId: user.id, position: 1 },
+    ]);
+    // Ensure fresh cache miss reflecting updated playlist songs
+    await redis.del(cacheKeys.library.me(user.id));
+
+    const libFreshRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/library/me",
+      headers: { authorization: `Bearer ${tokens.accessToken}` },
+    });
+    if (libFreshRes.statusCode !== 200) {
+      throw new Error(`Expected 200 for /library/me, got ${libFreshRes.statusCode}`);
+    }
+    const libFresh = JSON.parse(libFreshRes.body);
+    const alicePl = libFresh.playlists.find((p: any) => p.id === freshPlaylist.id);
+    if (!alicePl || alicePl.tracksCount !== 1) {
+      throw new Error(`Expected tracksCount=1 excluding soft-deleted song, got ${alicePl?.tracksCount}`);
+    }
+    const libTtl = await redis.ttl(cacheKeys.library.me(user.id));
+    if (libTtl <= 0 || libTtl > 60) {
+      throw new Error(`Expected /library/me cache TTL in (0, 60], got ${libTtl}`);
+    }
+
+    await followsCacheService.followArtist(user.id, pinArtist.id);
+    // Re-populate cache so following is reflected, then verify unfollow invalidates it
+    await app.inject({
+      method: "GET",
+      url: "/api/v1/library/me",
+      headers: { authorization: `Bearer ${tokens.accessToken}` },
+    });
+    await followsCacheService.unfollowArtist(user.id, pinArtist.id);
+    const libExistsAfterMut = await redis.exists(cacheKeys.library.me(user.id));
+    if (libExistsAfterMut !== 0) {
+      throw new Error("Expected /library/me cache to be invalidated on follow/unfollow");
+    }
+    console.log(`   ✅ /library/me cached (TTL=${libTtl}s), invalidated on mutation, and soft-deleted songs excluded from tracksCount\n`);
+
     console.log("🎉 ALL LIBRARY TESTS PASSED SUCCESSFULLY!\n");
   } finally {
     if (createdUserIds.length > 0) {
+      for (const uid of createdUserIds) {
+        await redis.del(cacheKeys.library.me(uid));
+      }
       await db.delete(users).where(inArray(users.id, createdUserIds));
     }
     const { stopOutboxRelay } = await import("../../lib/queue/outbox.relay");
     stopOutboxRelay();
     await redis.quit();
     await pgClient.end();
-    process.exit(0);
   }
 }
 
-runLibraryTests().catch((err) => {
-  console.error("❌ Library Test Suite Failed:", err);
-  process.exit(1);
-});
+runLibraryTests()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error("❌ Library Test Suite Failed:", err);
+    process.exit(1);
+  });

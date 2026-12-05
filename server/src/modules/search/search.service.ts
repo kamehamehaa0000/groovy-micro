@@ -43,6 +43,26 @@ export class SearchService {
     const limit = input.limit || 5;
     const type = input.type || "all";
     const pattern = `%${cleanQuery}%`;
+    const normalizedQuery = cleanQuery.toLowerCase().replace(/\s+/g, " ");
+    const canUseGlobalCache =
+      !_requesterId &&
+      normalizedQuery.length >= 2 &&
+      normalizedQuery.length <= 40 &&
+      limit <= 10;
+    const searchCacheKey = canUseGlobalCache
+      ? cacheKeys.search.global(type, limit, normalizedQuery)
+      : null;
+
+    if (searchCacheKey) {
+      const cachedRaw = await redis.get(searchCacheKey).catch(() => null);
+      if (cachedRaw) {
+        try {
+          return JSON.parse(cachedRaw) as GlobalSearchResponse;
+        } catch {
+          // Fall through to DB on corrupt cache payload
+        }
+      }
+    }
 
     const searchAll = type === "all";
     const shouldSearchSongs = searchAll || type === "songs";
@@ -436,7 +456,7 @@ export class SearchService {
       }
     }
 
-    return {
+    const response: GlobalSearchResponse = {
       query: rawQuery,
       topResult,
       songs: mappedSongs,
@@ -445,5 +465,21 @@ export class SearchService {
       playlists: mappedPlaylists,
       users: mappedUsers,
     };
+
+    if (searchCacheKey) {
+      const totalHits =
+        mappedSongs.length +
+        mappedAlbums.length +
+        mappedArtists.length +
+        mappedPlaylists.length +
+        mappedUsers.length;
+      if (totalHits > 0) {
+        await redis
+          .set(searchCacheKey, JSON.stringify(response), "EX", 45)
+          .catch(() => null);
+      }
+    }
+
+    return response;
   }
 }

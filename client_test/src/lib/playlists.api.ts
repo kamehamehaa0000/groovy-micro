@@ -50,11 +50,16 @@ export const playlistsApi = {
    * Pass `songIds` to also receive `containsCount` / `containsAll` per
    * playlist — one request hydrates the "already added" state for a batch.
    */
-  async getUserPlaylists(songIds?: string[]): Promise<{ playlists: Playlist[] }> {
+  async getUserPlaylists(
+    songIds?: string[],
+    pagination?: { page?: number; limit?: number }
+  ): Promise<{ playlists: Playlist[] }> {
     const params = new URLSearchParams();
     if (songIds && songIds.length > 0) {
       params.append("songIds", songIds.join(","));
     }
+    if (pagination?.page) params.append("page", String(pagination.page));
+    if (pagination?.limit) params.append("limit", String(pagination.limit));
     const qs = params.toString();
     return apiFetch<{ playlists: Playlist[] }>(
       `/api/v1/playlists/me${qs ? `?${qs}` : ""}`
@@ -71,8 +76,16 @@ export const playlistsApi = {
   /**
    * Retrieve full list of saved playlists in user's library.
    */
-  async getUserSavedPlaylists(): Promise<{ playlists: Playlist[] }> {
-    return apiFetch<{ playlists: Playlist[] }>("/api/v1/playlists/saved");
+  async getUserSavedPlaylists(
+    pagination?: { page?: number; limit?: number }
+  ): Promise<{ playlists: Playlist[] }> {
+    const params = new URLSearchParams();
+    if (pagination?.page) params.append("page", String(pagination.page));
+    if (pagination?.limit) params.append("limit", String(pagination.limit));
+    const qs = params.toString();
+    return apiFetch<{ playlists: Playlist[] }>(
+      `/api/v1/playlists/saved${qs ? `?${qs}` : ""}`
+    );
   },
 
   /**
@@ -83,11 +96,14 @@ export const playlistsApi = {
   async getPlaylistById(
     id: string,
     shareToken?: string,
-    collabToken?: string
+    collabToken?: string,
+    trackRange?: { offset?: number; limit?: number }
   ): Promise<PlaylistDetail> {
     const params = new URLSearchParams();
     if (shareToken) params.append("shareToken", shareToken);
     if (collabToken) params.append("collabToken", collabToken);
+    if (trackRange?.offset !== undefined) params.append("offset", String(trackRange.offset));
+    if (trackRange?.limit !== undefined) params.append("limit", String(trackRange.limit));
     const qs = params.toString();
     const url = `/api/v1/playlists/${id}${qs ? `?${qs}` : ""}`;
     return apiFetch<PlaylistDetail>(url);

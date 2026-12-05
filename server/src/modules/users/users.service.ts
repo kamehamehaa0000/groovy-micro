@@ -108,6 +108,7 @@ export class UsersService {
 
     // Display name, location and preferences feed the composite profile
     await cacheManager.invalidateSelfProfile(userId)
+    await cacheManager.invalidate(cacheKeys.users.publicProfile(userId))
 
     return updatedUser
   }
@@ -305,6 +306,7 @@ export class UsersService {
 
     // Privacy and locker preferences are all reported by the composite profile
     await cacheManager.invalidateSelfProfile(userId)
+    await cacheManager.invalidate(cacheKeys.users.publicProfile(userId))
 
     return updatedUser
   }
@@ -316,60 +318,78 @@ export class UsersService {
     targetUserId: string,
     requesterId?: string,
   ): Promise<UserProfileResponse> {
-    const [user] = await db
-      .select({
-        id: users.id,
-        displayName: users.displayName,
-        avatarUrl: users.avatarUrl,
-        role: users.role,
-        isPrivateAccount: users.isPrivateAccount,
-        libraryPrivacy: users.libraryPrivacy,
-        isActive: users.isActive,
-        createdAt: users.createdAt,
-      })
-      .from(users)
-      .where(eq(users.id, targetUserId))
-      .limit(1)
+    const publicProfile = await cacheManager.getOrSet(
+      cacheKeys.users.publicProfile(targetUserId),
+      async () => {
+        const [user] = await db
+          .select({
+            id: users.id,
+            displayName: users.displayName,
+            avatarUrl: users.avatarUrl,
+            role: users.role,
+            isPrivateAccount: users.isPrivateAccount,
+            libraryPrivacy: users.libraryPrivacy,
+            isActive: users.isActive,
+            createdAt: users.createdAt,
+          })
+          .from(users)
+          .where(eq(users.id, targetUserId))
+          .limit(1)
 
-    if (!user || !user.isActive) {
+        if (!user || !user.isActive) {
+          return null
+        }
+
+        const [[followersRes], [followingRes], [playlistsRes]] =
+          await Promise.all([
+            db
+              .select({ count: count() })
+              .from(userFollows)
+              .where(
+                and(
+                  eq(userFollows.followingId, targetUserId),
+                  eq(userFollows.status, 'ACCEPTED'),
+                ),
+              ),
+            db
+              .select({ count: count() })
+              .from(userFollows)
+              .where(
+                and(
+                  eq(userFollows.followerId, targetUserId),
+                  eq(userFollows.status, 'ACCEPTED'),
+                ),
+              ),
+            db
+              .select({ count: count() })
+              .from(playlists)
+              .where(
+                and(
+                  eq(playlists.ownerId, targetUserId),
+                  eq(playlists.visibility, 'PUBLIC'),
+                ),
+              ),
+          ])
+
+        return {
+          id: user.id,
+          displayName: user.displayName,
+          avatarUrl: user.avatarUrl,
+          role: user.role,
+          isPrivateAccount: user.isPrivateAccount,
+          libraryPrivacy: user.libraryPrivacy,
+          followersCount: Number(followersRes?.count || 0),
+          followingCount: Number(followingRes?.count || 0),
+          publicPlaylistsCount: Number(playlistsRes?.count || 0),
+          createdAt: user.createdAt,
+        }
+      },
+      60,
+    )
+
+    if (!publicProfile) {
       throw this.fastify.httpErrors.notFound('User not found')
     }
-
-    // Followers count (ACCEPTED follows only)
-    const [followersRes] = await db
-      .select({ count: count() })
-      .from(userFollows)
-      .where(
-        and(
-          eq(userFollows.followingId, targetUserId),
-          eq(userFollows.status, 'ACCEPTED'),
-        ),
-      )
-    const followersCount = Number(followersRes?.count || 0)
-
-    // Following count (ACCEPTED follows only)
-    const [followingRes] = await db
-      .select({ count: count() })
-      .from(userFollows)
-      .where(
-        and(
-          eq(userFollows.followerId, targetUserId),
-          eq(userFollows.status, 'ACCEPTED'),
-        ),
-      )
-    const followingCount = Number(followingRes?.count || 0)
-
-    // Public playlists count
-    const [playlistsRes] = await db
-      .select({ count: count() })
-      .from(playlists)
-      .where(
-        and(
-          eq(playlists.ownerId, targetUserId),
-          eq(playlists.visibility, 'PUBLIC'),
-        ),
-      )
-    const publicPlaylistsCount = Number(playlistsRes?.count || 0)
 
     // Relationship status
     let relationship: RelationshipStatus = 'NONE'
@@ -386,16 +406,8 @@ export class UsersService {
 
     return {
       user: {
-        id: user.id,
-        displayName: user.displayName,
-        avatarUrl: user.avatarUrl,
-        role: user.role,
-        isPrivateAccount: user.isPrivateAccount,
-        libraryPrivacy: user.libraryPrivacy,
-        followersCount,
-        followingCount,
-        publicPlaylistsCount,
-        createdAt: user.createdAt,
+        ...publicProfile,
+        createdAt: new Date(publicProfile.createdAt),
       },
       relationship,
     }
@@ -479,7 +491,7 @@ export class UsersService {
       likedSongsCountRes,
       likedSongsRows,
     ] = await Promise.all([
-      // 1. Created Playlists (PUBLIC)
+      // 1. Created Playlists (PUBLIC, count non-deleted songs only)
       db
         .select({
           id: playlists.id,
@@ -491,10 +503,14 @@ export class UsersService {
           savesCount: playlists.savesCount,
           createdAt: playlists.createdAt,
           updatedAt: playlists.updatedAt,
-          tracksCount: count(playlistSongs.id),
+          tracksCount: count(songs.id),
         })
         .from(playlists)
         .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
+        .leftJoin(
+          songs,
+          and(eq(playlistSongs.songId, songs.id), isNull(songs.deletedAt)),
+        )
         .where(
           and(
             eq(playlists.ownerId, targetUserId),
@@ -502,9 +518,10 @@ export class UsersService {
           ),
         )
         .groupBy(playlists.id)
-        .orderBy(desc(playlists.createdAt)),
+        .orderBy(desc(playlists.createdAt))
+        .limit(100),
 
-      // 2. Saved Playlists (PUBLIC)
+      // 2. Saved Playlists (PUBLIC, count non-deleted songs only)
       db
         .select({
           id: playlists.id,
@@ -519,12 +536,16 @@ export class UsersService {
           ownerAvatarUrl: users.avatarUrl,
           savedAt: userLibraryPlaylists.savedAt,
           createdAt: playlists.createdAt,
-          tracksCount: count(playlistSongs.id),
+          tracksCount: count(songs.id),
         })
         .from(userLibraryPlaylists)
         .innerJoin(playlists, eq(userLibraryPlaylists.playlistId, playlists.id))
         .innerJoin(users, eq(playlists.ownerId, users.id))
         .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
+        .leftJoin(
+          songs,
+          and(eq(playlistSongs.songId, songs.id), isNull(songs.deletedAt)),
+        )
         .where(
           and(
             eq(userLibraryPlaylists.userId, targetUserId),
@@ -537,7 +558,8 @@ export class UsersService {
           users.avatarUrl,
           userLibraryPlaylists.savedAt,
         )
-        .orderBy(desc(userLibraryPlaylists.savedAt)),
+        .orderBy(desc(userLibraryPlaylists.savedAt))
+        .limit(100),
 
       // 3. Saved Albums (PUBLIC)
       db
@@ -568,7 +590,8 @@ export class UsersService {
             ),
           ),
         )
-        .orderBy(desc(albumLikes.createdAt)),
+        .orderBy(desc(albumLikes.createdAt))
+        .limit(100),
 
       // 4. Pre-saved Releases
       db
@@ -597,7 +620,8 @@ export class UsersService {
             gt(albums.scheduledReleaseAt, sql`NOW()`),
           ),
         )
-        .orderBy(desc(releasePresaves.createdAt)),
+        .orderBy(desc(releasePresaves.createdAt))
+        .limit(100),
 
       // 5. Liked songs total count (public live global tracks only)
       db

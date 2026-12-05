@@ -472,6 +472,7 @@ export class CatalogService {
       slug: result.slug,
       artistId: result.artistId,
     });
+    await cacheManager.invalidateUserLibrary(userId);
 
     return result;
   }
@@ -923,6 +924,7 @@ export class CatalogService {
     if (albumSongs.length > 0) {
       await playlistsCacheService.invalidatePlaylistsForSongs(albumSongs.map((s) => s.id));
     }
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       ...res,
@@ -995,6 +997,7 @@ export class CatalogService {
     if (albumSongs.length > 0) {
       await playlistsCacheService.invalidatePlaylistsForSongs(albumSongs.map((s) => s.id));
     }
+    await cacheManager.invalidateUserLibrary(userId);
 
     return res;
   }
@@ -1075,6 +1078,7 @@ export class CatalogService {
     await presavesCacheService.cleanupUserPreSavedAlbums(albumId);
     await cacheManager.invalidateGlobalDiscoveryFeeds();
     await cacheManager.invalidateRecommendationsForUser(userId);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       success: true,
@@ -1324,6 +1328,7 @@ export class CatalogService {
         artistId: artist.id,
       });
     }
+    await cacheManager.invalidateUserLibrary(userId);
 
     return createdSong;
   }
@@ -1953,6 +1958,7 @@ export class CatalogService {
     }
 
     await playlistsCacheService.invalidatePlaylistsForSongs([songId]);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       ...res,
@@ -2050,6 +2056,7 @@ export class CatalogService {
     }
 
     await playlistsCacheService.invalidatePlaylistsForSongs([songId]);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return res;
   }
@@ -2167,6 +2174,7 @@ export class CatalogService {
       cacheKeys.catalog.artistAlbumsTag(artist.id)
     );
     await playlistsCacheService.invalidatePlaylistsForSongs([songId]);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       success: true,
@@ -2623,65 +2631,11 @@ export class CatalogService {
       userLikedSongIds = new Set(likes.map((l) => l.songId));
     }
 
-    // 4. Personal Collection Matches ("In Your Collection" shelf)
-    let inYourCollection: any[] = [];
-    if (currentUserId) {
-      const [userRecord] = await db
-        .select({ lockerLinkToGlobalArtists: users.lockerLinkToGlobalArtists })
-        .from(users)
-        .where(eq(users.id, currentUserId))
-        .limit(1);
-
-      const isLockerLinkEnabled = userRecord?.lockerLinkToGlobalArtists !== false;
-
-      if (isLockerLinkEnabled) {
-        const cleanStageName = artist.stageName.trim();
-        const personalTracks = await db
-          .select({
-            id: songs.id,
-            title: songs.title,
-            slug: songs.slug,
-            durationSeconds: songs.durationSeconds,
-            audioUrl: songs.audioUrl,
-            hlsManifestUrl: songs.hlsManifestUrl,
-            rawAudioKey: songs.rawAudioKey,
-            coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
-            playsCount: songs.playsCount,
-            likesCount: songs.likesCount,
-            albumId: songs.albumId,
-            albumTitle: albums.title,
-            albumSlug: albums.slug,
-            artistName: artistProfiles.stageName,
-            scope: songs.scope,
-          })
-          .from(songs)
-          .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
-          .leftJoin(albums, eq(songs.albumId, albums.id))
-          .where(
-            and(
-              eq(songs.scope, "PERSONAL"),
-              eq(songs.uploaderUserId, currentUserId),
-              isNull(songs.deletedAt),
-              or(
-                ilike(artistProfiles.stageName, cleanStageName),
-                sql`EXISTS (
-                  SELECT 1 FROM song_credits sc
-                  INNER JOIN artist_profiles ap ON sc.artist_id = ap.id
-                  WHERE sc.song_id = ${songs.id}
-                  AND LOWER(TRIM(ap.stage_name)) = LOWER(TRIM(${cleanStageName}))
-                )`
-              )
-            )
-          )
-          .limit(50);
-
-        inYourCollection = personalTracks.map((t) => ({
-          ...t,
-          isPersonal: true,
-          isStreamable: true,
-        }));
-      }
-    }
+    const inYourCollection = await this.getArtistPersonalCollectionMatches(
+      artist.id,
+      artist.stageName,
+      currentUserId
+    );
 
     return {
       artist,
@@ -2697,6 +2651,73 @@ export class CatalogService {
       appearsOn: appearsOnCredits,
       inYourCollection,
     };
+  }
+
+  /**
+   * Resolves a viewer's matching PERSONAL locker songs for a global artist page ("In Your Collection").
+   */
+  async getArtistPersonalCollectionMatches(
+    _artistId: string,
+    stageName: string,
+    currentUserId?: string
+  ) {
+    if (!currentUserId) return [];
+
+    const [userRecord] = await db
+      .select({ lockerLinkToGlobalArtists: users.lockerLinkToGlobalArtists })
+      .from(users)
+      .where(eq(users.id, currentUserId))
+      .limit(1);
+
+    if (userRecord?.lockerLinkToGlobalArtists === false) {
+      return [];
+    }
+
+    const cleanStageName = stageName.trim();
+    const personalTracks = await db
+      .select({
+        id: songs.id,
+        title: songs.title,
+        slug: songs.slug,
+        durationSeconds: songs.durationSeconds,
+        audioUrl: songs.audioUrl,
+        hlsManifestUrl: songs.hlsManifestUrl,
+        rawAudioKey: songs.rawAudioKey,
+        coverImageUrl: sql<string | null>`COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl})`,
+        playsCount: songs.playsCount,
+        likesCount: songs.likesCount,
+        albumId: songs.albumId,
+        albumTitle: albums.title,
+        albumSlug: albums.slug,
+        artistName: artistProfiles.stageName,
+        scope: songs.scope,
+      })
+      .from(songs)
+      .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
+      .where(
+        and(
+          eq(songs.scope, "PERSONAL"),
+          eq(songs.uploaderUserId, currentUserId),
+          isNull(songs.deletedAt),
+          or(
+            ilike(artistProfiles.stageName, cleanStageName),
+            sql`EXISTS (
+              SELECT 1 FROM song_credits sc
+              INNER JOIN artist_profiles ap ON sc.artist_id = ap.id
+              WHERE sc.song_id = ${songs.id}
+              AND LOWER(TRIM(ap.stage_name)) = LOWER(TRIM(${cleanStageName}))
+            )`
+          )
+        )
+      )
+      .limit(50);
+
+    return personalTracks.map((t) => ({
+      ...t,
+      isPersonal: true,
+      isStreamable: true,
+    }));
   }
 
   /**
@@ -2863,6 +2884,7 @@ export class CatalogService {
     );
     await cacheManager.invalidateGlobalDiscoveryFeeds();
     await cacheManager.invalidateRecommendationsForUser(userId);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       success: true,

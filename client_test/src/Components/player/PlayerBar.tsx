@@ -82,7 +82,7 @@ export function PlayerBar() {
 
   const likedSongIds = useLikesStore((s) => s.likedSongIds)
   const toggleSongLike = useLikesStore((s) => s.toggleSongLike)
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
 
   const activeRoom = useJamStore((s) => s.activeRoom)
   const isJamHost = useJamStore((s) => s.isHost)

@@ -28,7 +28,11 @@ import {
   isPublicLiveAlbumCondition,
   isPublicLiveSongCondition,
 } from "../../lib/visibility";
+import { cacheKeys, cacheManager } from "../../lib/cache";
 import type { PinItemInput } from "./library.schemas";
+
+const LIBRARY_ME_CACHE_TTL_SEC = 60;
+const MAX_LIBRARY_COLLECTION_ITEMS = 250;
 
 /**
  * Maximum number of items a user may pin to the top of their library.
@@ -45,331 +49,346 @@ export class LibraryService {
    * Retrieves user's complete private library hub payload in a single consolidated call.
    */
   async getUserLibrary(userId: string) {
-    const [
-      createdPlaylists,
-      savedPlaylists,
-      savedReleases,
-      followedArtists,
-      likedSongsSummary,
-      personalReleasesSummary,
-      personalTracksSummary,
-      userPins,
-    ] = await Promise.all([
-      // 1. Created Playlists
-      db
-        .select({
-          id: playlists.id,
-          title: playlists.title,
-          description: playlists.description,
-          coverImageUrl: playlists.coverImageUrl,
-          visibility: playlists.visibility,
-          isCollaborative: playlists.isCollaborative,
-          ownerId: playlists.ownerId,
-          ownerName: users.displayName,
-          ownerAvatarUrl: users.avatarUrl,
-          savesCount: playlists.savesCount,
-          createdAt: playlists.createdAt,
-          updatedAt: playlists.updatedAt,
-          tracksCount: count(playlistSongs.id),
-        })
-        .from(playlists)
-        .innerJoin(users, eq(playlists.ownerId, users.id))
-        .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
-        .where(eq(playlists.ownerId, userId))
-        .groupBy(
-          playlists.id,
-          users.displayName,
-          users.avatarUrl,
-          playlists.createdAt,
-          playlists.updatedAt
-        )
-        .orderBy(desc(playlists.createdAt)),
-
-      // 2. Saved Playlists (excluding own playlists)
-      db
-        .select({
-          id: playlists.id,
-          title: playlists.title,
-          description: playlists.description,
-          coverImageUrl: playlists.coverImageUrl,
-          visibility: playlists.visibility,
-          isCollaborative: playlists.isCollaborative,
-          ownerId: playlists.ownerId,
-          ownerName: users.displayName,
-          ownerAvatarUrl: users.avatarUrl,
-          savesCount: playlists.savesCount,
-          savedAt: userLibraryPlaylists.savedAt,
-          tracksCount: count(playlistSongs.id),
-        })
-        .from(userLibraryPlaylists)
-        .innerJoin(playlists, eq(userLibraryPlaylists.playlistId, playlists.id))
-        .innerJoin(users, eq(playlists.ownerId, users.id))
-        .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
-        .where(
-          and(
-            eq(userLibraryPlaylists.userId, userId),
-            ne(playlists.ownerId, userId),
-            or(
-              ne(playlists.visibility, "PRIVATE"),
-              sql`EXISTS (SELECT 1 FROM playlist_collaborators pc WHERE pc.playlist_id = ${playlists.id} AND pc.user_id = ${userId})`
+    return await cacheManager.getOrSet(
+      cacheKeys.library.me(userId),
+      async () => {
+        const [
+          createdPlaylists,
+          savedPlaylists,
+          savedReleases,
+          followedArtists,
+          likedSongsSummary,
+          personalReleasesSummary,
+          personalTracksSummary,
+          userPins,
+        ] = await Promise.all([
+          // 1. Created Playlists (count non-deleted songs only)
+          db
+            .select({
+              id: playlists.id,
+              title: playlists.title,
+              description: playlists.description,
+              coverImageUrl: playlists.coverImageUrl,
+              visibility: playlists.visibility,
+              isCollaborative: playlists.isCollaborative,
+              ownerId: playlists.ownerId,
+              ownerName: users.displayName,
+              ownerAvatarUrl: users.avatarUrl,
+              savesCount: playlists.savesCount,
+              createdAt: playlists.createdAt,
+              updatedAt: playlists.updatedAt,
+              tracksCount: count(songs.id),
+            })
+            .from(playlists)
+            .innerJoin(users, eq(playlists.ownerId, users.id))
+            .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
+            .leftJoin(
+              songs,
+              and(eq(playlistSongs.songId, songs.id), isNull(songs.deletedAt))
             )
-          )
-        )
-        .groupBy(
-          playlists.id,
-          users.displayName,
-          users.avatarUrl,
-          userLibraryPlaylists.savedAt
-        )
-        .orderBy(desc(userLibraryPlaylists.savedAt)),
+            .where(eq(playlists.ownerId, userId))
+            .groupBy(
+              playlists.id,
+              users.displayName,
+              users.avatarUrl,
+              playlists.createdAt,
+              playlists.updatedAt
+            )
+            .orderBy(desc(playlists.createdAt))
+            .limit(MAX_LIBRARY_COLLECTION_ITEMS),
 
-      // 3. Saved Releases (Albums, EPs, LPs, Singles)
-      db
-        .select({
-          id: albums.id,
-          title: albums.title,
-          slug: albums.slug,
-          coverImageUrl: albums.coverImageUrl,
-          albumType: albums.albumType,
-          releaseDate: albums.releaseDate,
-          artistId: albums.artistId,
-          artistName: artistProfiles.stageName,
-          artistSlug: artistProfiles.slug,
-          savedAt: albumLikes.createdAt,
-          tracksCount: count(songs.id),
-        })
-        .from(albumLikes)
-        .innerJoin(albums, eq(albumLikes.albumId, albums.id))
-        .innerJoin(artistProfiles, eq(albums.artistId, artistProfiles.id))
-        .leftJoin(
-          songs,
-          and(eq(songs.albumId, albums.id), isNull(songs.deletedAt))
-        )
-        .where(
-          and(
-            eq(albumLikes.userId, userId),
-            or(
-              isPublicLiveAlbumCondition(),
+          // 2. Saved Playlists (excluding own playlists; count non-deleted songs only)
+          db
+            .select({
+              id: playlists.id,
+              title: playlists.title,
+              description: playlists.description,
+              coverImageUrl: playlists.coverImageUrl,
+              visibility: playlists.visibility,
+              isCollaborative: playlists.isCollaborative,
+              ownerId: playlists.ownerId,
+              ownerName: users.displayName,
+              ownerAvatarUrl: users.avatarUrl,
+              savesCount: playlists.savesCount,
+              savedAt: userLibraryPlaylists.savedAt,
+              tracksCount: count(songs.id),
+            })
+            .from(userLibraryPlaylists)
+            .innerJoin(playlists, eq(userLibraryPlaylists.playlistId, playlists.id))
+            .innerJoin(users, eq(playlists.ownerId, users.id))
+            .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
+            .leftJoin(
+              songs,
+              and(eq(playlistSongs.songId, songs.id), isNull(songs.deletedAt))
+            )
+            .where(
               and(
-                isNull(albums.deletedAt),
-                eq(albums.scope, "GLOBAL"),
-                eq(artistProfiles.userId, userId)
+                eq(userLibraryPlaylists.userId, userId),
+                ne(playlists.ownerId, userId),
+                or(
+                  ne(playlists.visibility, "PRIVATE"),
+                  sql`EXISTS (SELECT 1 FROM playlist_collaborators pc WHERE pc.playlist_id = ${playlists.id} AND pc.user_id = ${userId})`
+                )
               )
             )
-          )
-        )
-        .groupBy(
-          albums.id,
-          artistProfiles.stageName,
-          artistProfiles.slug,
-          albumLikes.createdAt
-        )
-        .orderBy(desc(albumLikes.createdAt)),
+            .groupBy(
+              playlists.id,
+              users.displayName,
+              users.avatarUrl,
+              userLibraryPlaylists.savedAt
+            )
+            .orderBy(desc(userLibraryPlaylists.savedAt))
+            .limit(MAX_LIBRARY_COLLECTION_ITEMS),
 
-      // 4. Followed Artists
-      db
-        .select({
-          id: artistProfiles.id,
-          stageName: artistProfiles.stageName,
-          slug: artistProfiles.slug,
-          avatarUrl: artistProfiles.avatarUrl,
-          verified: artistProfiles.verified,
-          followedAt: artistFollowers.createdAt,
-        })
-        .from(artistFollowers)
-        .innerJoin(
-          artistProfiles,
-          eq(artistFollowers.artistId, artistProfiles.id)
-        )
-        .where(eq(artistFollowers.userId, userId))
-        .orderBy(desc(artistFollowers.createdAt)),
-
-      // 5. Liked Songs Summary
-      db
-        .select({
-          total: count(),
-          lastAddedAt: max(songLikes.createdAt),
-        })
-        .from(songLikes)
-        .innerJoin(songs, eq(songLikes.songId, songs.id))
-        .leftJoin(albums, eq(songs.albumId, albums.id))
-        .where(
-          and(
-            eq(songLikes.userId, userId),
-            or(
-              isPublicLiveSongCondition(),
+          // 3. Saved Releases (Albums, EPs, LPs, Singles)
+          db
+            .select({
+              id: albums.id,
+              title: albums.title,
+              slug: albums.slug,
+              coverImageUrl: albums.coverImageUrl,
+              albumType: albums.albumType,
+              releaseDate: albums.releaseDate,
+              artistId: albums.artistId,
+              artistName: artistProfiles.stageName,
+              artistSlug: artistProfiles.slug,
+              savedAt: albumLikes.createdAt,
+              tracksCount: count(songs.id),
+            })
+            .from(albumLikes)
+            .innerJoin(albums, eq(albumLikes.albumId, albums.id))
+            .innerJoin(artistProfiles, eq(albums.artistId, artistProfiles.id))
+            .leftJoin(
+              songs,
+              and(eq(songs.albumId, albums.id), isNull(songs.deletedAt))
+            )
+            .where(
               and(
-                isNull(songs.deletedAt),
+                eq(albumLikes.userId, userId),
+                or(
+                  isPublicLiveAlbumCondition(),
+                  and(
+                    isNull(albums.deletedAt),
+                    eq(albums.scope, "GLOBAL"),
+                    eq(artistProfiles.userId, userId)
+                  )
+                )
+              )
+            )
+            .groupBy(
+              albums.id,
+              artistProfiles.stageName,
+              artistProfiles.slug,
+              albumLikes.createdAt
+            )
+            .orderBy(desc(albumLikes.createdAt))
+            .limit(MAX_LIBRARY_COLLECTION_ITEMS),
+
+          // 4. Followed Artists
+          db
+            .select({
+              id: artistProfiles.id,
+              stageName: artistProfiles.stageName,
+              slug: artistProfiles.slug,
+              avatarUrl: artistProfiles.avatarUrl,
+              verified: artistProfiles.verified,
+              followedAt: artistFollowers.createdAt,
+            })
+            .from(artistFollowers)
+            .innerJoin(
+              artistProfiles,
+              eq(artistFollowers.artistId, artistProfiles.id)
+            )
+            .where(eq(artistFollowers.userId, userId))
+            .orderBy(desc(artistFollowers.createdAt))
+            .limit(MAX_LIBRARY_COLLECTION_ITEMS),
+
+          // 5. Liked Songs Summary
+          db
+            .select({
+              total: count(),
+              lastAddedAt: max(songLikes.createdAt),
+            })
+            .from(songLikes)
+            .innerJoin(songs, eq(songLikes.songId, songs.id))
+            .leftJoin(albums, eq(songs.albumId, albums.id))
+            .where(
+              and(
+                eq(songLikes.userId, userId),
+                or(
+                  isPublicLiveSongCondition(),
+                  and(
+                    isNull(songs.deletedAt),
+                    eq(songs.scope, "PERSONAL"),
+                    eq(songs.uploaderUserId, userId)
+                  )
+                )
+              )
+            ),
+
+          // 6a. Personal Collection Releases Summary
+          db
+            .select({
+              total: count(),
+              lastAddedAt: max(albums.createdAt),
+            })
+            .from(albums)
+            .where(
+              and(
+                eq(albums.uploaderUserId, userId),
+                eq(albums.scope, "PERSONAL"),
+                isNull(albums.deletedAt)
+              )
+            ),
+
+          // 6b. Personal Collection Tracks Summary
+          db
+            .select({
+              total: count(),
+            })
+            .from(songs)
+            .where(
+              and(
+                eq(songs.uploaderUserId, userId),
                 eq(songs.scope, "PERSONAL"),
-                eq(songs.uploaderUserId, userId)
+                isNull(songs.deletedAt)
               )
-            )
-          )
-        ),
+            ),
 
-      // 6a. Personal Collection Releases Summary
-      db
-        .select({
-          total: count(),
-          lastAddedAt: max(albums.createdAt),
-        })
-        .from(albums)
-        .where(
-          and(
-            eq(albums.uploaderUserId, userId),
-            eq(albums.scope, "PERSONAL"),
-            isNull(albums.deletedAt)
-          )
-        ),
+          // 7. User Pins
+          db
+            .select({
+              id: userLibraryPins.id,
+              itemType: userLibraryPins.itemType,
+              itemId: userLibraryPins.itemId,
+              pinnedAt: userLibraryPins.pinnedAt,
+            })
+            .from(userLibraryPins)
+            .where(eq(userLibraryPins.userId, userId))
+            .orderBy(desc(userLibraryPins.pinnedAt)),
+        ]);
 
-      // 6b. Personal Collection Tracks Summary
-      db
-        .select({
-          total: count(),
-        })
-        .from(songs)
-        .where(
-          and(
-            eq(songs.uploaderUserId, userId),
-            eq(songs.scope, "PERSONAL"),
-            isNull(songs.deletedAt)
-          )
-        ),
+        const formattedPlaylists = [
+          ...createdPlaylists.map((p) => ({
+            id: p.id,
+            title: p.title,
+            description: p.description,
+            coverImageUrl: p.coverImageUrl,
+            visibility: p.visibility,
+            isCollaborative: p.isCollaborative,
+            isOwner: true,
+            ownerId: p.ownerId,
+            ownerName: p.ownerName,
+            ownerAvatarUrl: p.ownerAvatarUrl,
+            savesCount: p.savesCount,
+            tracksCount: Number(p.tracksCount),
+            addedAt: p.createdAt.toISOString(),
+          })),
+          ...savedPlaylists.map((p) => ({
+            id: p.id,
+            title: p.title,
+            description: p.description,
+            coverImageUrl: p.coverImageUrl,
+            visibility: p.visibility,
+            isCollaborative: p.isCollaborative,
+            isOwner: false,
+            ownerId: p.ownerId,
+            ownerName: p.ownerName,
+            ownerAvatarUrl: p.ownerAvatarUrl,
+            savesCount: p.savesCount,
+            tracksCount: Number(p.tracksCount),
+            addedAt: p.savedAt.toISOString(),
+          })),
+        ];
 
-      // 7. User Pins
-      db
-        .select({
-          id: userLibraryPins.id,
-          itemType: userLibraryPins.itemType,
-          itemId: userLibraryPins.itemId,
-          pinnedAt: userLibraryPins.pinnedAt,
-        })
-        .from(userLibraryPins)
-        .where(eq(userLibraryPins.userId, userId))
-        .orderBy(desc(userLibraryPins.pinnedAt)),
-    ]);
+        const formattedReleases = savedReleases.map((r) => ({
+          id: r.id,
+          title: r.title,
+          slug: r.slug,
+          coverImageUrl: r.coverImageUrl,
+          albumType: r.albumType,
+          releaseDate: r.releaseDate,
+          artistId: r.artistId,
+          artistName: r.artistName,
+          artistSlug: r.artistSlug,
+          savedAt: r.savedAt.toISOString(),
+          tracksCount: Number(r.tracksCount),
+        }));
 
-    const formattedPlaylists = [
-      ...createdPlaylists.map((p) => ({
-        id: p.id,
-        title: p.title,
-        description: p.description,
-        coverImageUrl: p.coverImageUrl,
-        visibility: p.visibility,
-        isCollaborative: p.isCollaborative,
-        isOwner: true,
-        ownerId: p.ownerId,
-        ownerName: p.ownerName,
-        ownerAvatarUrl: p.ownerAvatarUrl,
-        savesCount: p.savesCount,
-        tracksCount: Number(p.tracksCount),
-        addedAt: p.createdAt.toISOString(),
-      })),
-      ...savedPlaylists.map((p) => ({
-        id: p.id,
-        title: p.title,
-        description: p.description,
-        coverImageUrl: p.coverImageUrl,
-        visibility: p.visibility,
-        isCollaborative: p.isCollaborative,
-        isOwner: false,
-        ownerId: p.ownerId,
-        ownerName: p.ownerName,
-        ownerAvatarUrl: p.ownerAvatarUrl,
-        savesCount: p.savesCount,
-        tracksCount: Number(p.tracksCount),
-        addedAt: p.savedAt.toISOString(),
-      })),
-    ];
+        const formattedArtists = followedArtists.map((a) => ({
+          id: a.id,
+          stageName: a.stageName,
+          slug: a.slug,
+          avatarUrl: a.avatarUrl,
+          verified: a.verified,
+          followedAt: a.followedAt.toISOString(),
+        }));
 
-    const formattedReleases = savedReleases.map((r) => ({
-      id: r.id,
-      title: r.title,
-      slug: r.slug,
-      coverImageUrl: r.coverImageUrl,
-      albumType: r.albumType,
-      releaseDate: r.releaseDate,
-      artistId: r.artistId,
-      artistName: r.artistName,
-      artistSlug: r.artistSlug,
-      savedAt: r.savedAt.toISOString(),
-      tracksCount: Number(r.tracksCount),
-    }));
+        const likedSongs = {
+          totalTracks: Number(likedSongsSummary[0]?.total ?? 0),
+          lastAddedAt: likedSongsSummary[0]?.lastAddedAt
+            ? new Date(likedSongsSummary[0].lastAddedAt).toISOString()
+            : null,
+        };
 
-    const formattedArtists = followedArtists.map((a) => ({
-      id: a.id,
-      stageName: a.stageName,
-      slug: a.slug,
-      avatarUrl: a.avatarUrl,
-      verified: a.verified,
-      followedAt: a.followedAt.toISOString(),
-    }));
+        const personalCollection = {
+          totalReleases: Number(personalReleasesSummary[0]?.total ?? 0),
+          totalTracks: Number(personalTracksSummary[0]?.total ?? 0),
+          lastAddedAt: personalReleasesSummary[0]?.lastAddedAt
+            ? new Date(personalReleasesSummary[0].lastAddedAt).toISOString()
+            : null,
+        };
 
-    const likedSongs = {
-      totalTracks: Number(likedSongsSummary[0]?.total ?? 0),
-      lastAddedAt: likedSongsSummary[0]?.lastAddedAt
-        ? new Date(likedSongsSummary[0].lastAddedAt).toISOString()
-        : null,
-    };
+        // Prune pins whose target no longer exists in the user's library before
+        // returning/caching so stale pins never persist in Redis or eat pin slots.
+        const validPinKeys = new Set<string>([
+          "LIKED_SONGS:LIKED_SONGS",
+          "PERSONAL_COLLECTION:PERSONAL_COLLECTION",
+          ...formattedPlaylists.map((p) => `PLAYLIST:${p.id}`),
+          ...formattedReleases.map((r) => `ALBUM:${r.id}`),
+          ...formattedArtists.map((a) => `ARTIST:${a.id}`),
+        ]);
 
-    const personalCollection = {
-      totalReleases: Number(personalReleasesSummary[0]?.total ?? 0),
-      totalTracks: Number(personalTracksSummary[0]?.total ?? 0),
-      lastAddedAt: personalReleasesSummary[0]?.lastAddedAt
-        ? new Date(personalReleasesSummary[0].lastAddedAt).toISOString()
-        : null,
-    };
+        const livePins = userPins.filter((pin) =>
+          validPinKeys.has(`${pin.itemType}:${pin.itemId}`)
+        );
 
-    // Prune pins whose target no longer exists in the user's library (e.g. an
-    // unpinned-on-delete playlist, an unliked album or an unfollowed artist).
-    // Stale rows would otherwise silently count against MAX_LIBRARY_PINS and
-    // block pinning well before the visible limit. This read-path prune also
-    // self-heals the table.
-    const validPinKeys = new Set<string>([
-      "LIKED_SONGS:LIKED_SONGS",
-      "PERSONAL_COLLECTION:PERSONAL_COLLECTION",
-      ...formattedPlaylists.map((p) => `PLAYLIST:${p.id}`),
-      ...formattedReleases.map((r) => `ALBUM:${r.id}`),
-      ...formattedArtists.map((a) => `ARTIST:${a.id}`),
-    ]);
+        if (livePins.length !== userPins.length) {
+          const stalePinIds = userPins
+            .filter((pin) => !validPinKeys.has(`${pin.itemType}:${pin.itemId}`))
+            .map((pin) => pin.id);
+          await db
+            .delete(userLibraryPins)
+            .where(inArray(userLibraryPins.id, stalePinIds))
+            .catch((err) => {
+              console.error("[LibraryService] Failed to prune stale pins:", err);
+            });
+        }
 
-    const livePins = userPins.filter((pin) =>
-      validPinKeys.has(`${pin.itemType}:${pin.itemId}`)
+        const pins = livePins.map((pin) => ({
+          id: pin.id,
+          itemType: pin.itemType as
+            | "LIKED_SONGS"
+            | "PERSONAL_COLLECTION"
+            | "PLAYLIST"
+            | "ALBUM"
+            | "ARTIST",
+          itemId: pin.itemId,
+          pinnedAt: pin.pinnedAt.toISOString(),
+        }));
+
+        return {
+          likedSongs,
+          personalCollection,
+          playlists: formattedPlaylists,
+          releases: formattedReleases,
+          artists: formattedArtists,
+          pins,
+          maxPins: MAX_LIBRARY_PINS,
+        };
+      },
+      LIBRARY_ME_CACHE_TTL_SEC
     );
-
-    if (livePins.length !== userPins.length) {
-      const stalePinIds = userPins
-        .filter((pin) => !validPinKeys.has(`${pin.itemType}:${pin.itemId}`))
-        .map((pin) => pin.id);
-      // Best-effort cleanup — a failure here must not break the library read.
-      db.delete(userLibraryPins)
-        .where(inArray(userLibraryPins.id, stalePinIds))
-        .catch((err) => {
-          console.error("[LibraryService] Failed to prune stale pins:", err);
-        });
-    }
-
-    const pins = livePins.map((pin) => ({
-      id: pin.id,
-      itemType: pin.itemType as
-        | "LIKED_SONGS"
-        | "PERSONAL_COLLECTION"
-        | "PLAYLIST"
-        | "ALBUM"
-        | "ARTIST",
-      itemId: pin.itemId,
-      pinnedAt: pin.pinnedAt.toISOString(),
-    }));
-
-    return {
-      likedSongs,
-      personalCollection,
-      playlists: formattedPlaylists,
-      releases: formattedReleases,
-      artists: formattedArtists,
-      pins,
-      maxPins: MAX_LIBRARY_PINS,
-    };
   }
 
   /**
@@ -408,6 +427,8 @@ export class LibraryService {
       })
       .returning();
 
+    await cacheManager.invalidateUserLibrary(userId);
+
     return {
       success: true,
       pin: {
@@ -432,6 +453,8 @@ export class LibraryService {
           eq(userLibraryPins.itemId, itemId)
         )
       );
+
+    await cacheManager.invalidateUserLibrary(userId);
 
     return { success: true };
   }

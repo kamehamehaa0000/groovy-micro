@@ -139,9 +139,6 @@ export async function parseAudioFile(file: File): Promise<ParsedTrack> {
   const filenameMeta = parseFilenameHeuristics(file.name);
   const mimeType = getAudioMimeType(file.name, file.type);
 
-  // In parallel, measure duration with browser's native audio decoder
-  const nativeDurationPromise = getAudioDurationFromElement(file);
-
   let coverFile: File | null = null;
   let coverPreviewUrl: string | null = null;
   let tagTitle = "";
@@ -243,9 +240,9 @@ export async function parseAudioFile(file: File): Promise<ParsedTrack> {
     console.warn(`[AudioParser] parseBlob warning for ${file.name}:`, err);
   }
 
-  // 3. Resolve duration: use tag duration if available, else native HTML5 audio measurement
-  const nativeDuration = await nativeDurationPromise;
-  const durationSeconds = tagDuration > 0 ? tagDuration : nativeDuration;
+  // 3. Resolve duration: use tag duration if available, else fall back to HTML5 audio decoder
+  const durationSeconds =
+    tagDuration > 0 ? tagDuration : await getAudioDurationFromElement(file);
 
   // 4. Resolve Title & Artist: prioritize valid tags, then filename heuristics
   const title = tagTitle || filenameMeta.title || file.name.replace(/\.[^/.]+$/, "");

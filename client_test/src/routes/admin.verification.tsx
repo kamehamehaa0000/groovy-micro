@@ -1,5 +1,6 @@
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
-import { useState, useEffect, useDeferredValue } from 'react'
+import { useState, useEffect } from 'react'
+import { useDebouncedValue } from '../hooks/useDebouncedValue'
 import { useAuthStore } from '../stores/auth.store'
 import { artistsApi } from '../lib/artists.api'
 import type { AdminArtistListItem } from '../types/artist'
@@ -29,9 +30,7 @@ function AdminVerificationDeskComponent() {
 
   const [activeTab, setActiveTab] = useState<StatusFilter>('PENDING')
   const [search, setSearch] = useState('')
-  // The list renders against the deferred value, so typing never waits for
-  // the (debounced) request to come back.
-  const deferredSearch = useDeferredValue(search)
+  const debouncedSearch = useDebouncedValue(search, 300)
   const [applications, setApplications] = useState<AdminArtistListItem[]>([])
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(false)
@@ -63,7 +62,7 @@ function AdminVerificationDeskComponent() {
     try {
       const res = await artistsApi.adminListArtists({
         status: activeTab,
-        search: deferredSearch.trim() || undefined,
+        search: debouncedSearch.trim() || undefined,
         page: nextPage,
         limit: PAGE_SIZE,
       })
@@ -87,17 +86,7 @@ function AdminVerificationDeskComponent() {
     if (user?.role === 'ADMIN') {
       void fetchApplications(1, false)
     }
-  }, [activeTab, deferredSearch, user])
-
-  // Search debounce: the request waits for the field to settle.
-  useEffect(() => {
-    if (user?.role !== 'ADMIN') return
-    if (deferredSearch === search) return
-    const timer = setTimeout(() => {
-      void fetchApplications(1, false)
-    }, 300)
-    return () => clearTimeout(timer)
-  }, [search, deferredSearch])
+  }, [activeTab, debouncedSearch, user?.role])
 
   const handleApprove = async (artistId: string) => {
     setIsApprovingId(artistId)

@@ -228,6 +228,20 @@ export class CacheManager {
   }
 
   /**
+   * Invalidates consolidated `/library/me` caches for one or more users.
+   */
+  async invalidateUserLibrary(
+    ...userIds: Array<string | null | undefined>
+  ): Promise<void> {
+    const uniqueIds = Array.from(
+      new Set(userIds.filter((id): id is string => Boolean(id && id.trim())))
+    );
+    if (uniqueIds.length === 0) return;
+
+    await this.invalidate(...uniqueIds.map((id) => cacheKeys.library.me(id)));
+  }
+
+  /**
    * Clears a user's cached liked songs and albums sets.
    */
   async invalidateUserLikes(userId: string): Promise<void> {

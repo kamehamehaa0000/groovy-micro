@@ -1,4 +1,4 @@
-import { StrictMode } from 'react'
+import { StrictMode, useMemo } from 'react'
 import { createRoot } from 'react-dom/client'
 import { RouterProvider, createRouter } from '@tanstack/react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -29,7 +29,12 @@ declare module '@tanstack/react-router' {
 }
 
 function InnerApp() {
-  const auth = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
+  const isLoading = useAuthStore((s) => s.isLoading)
+  const auth = useMemo(
+    () => useAuthStore.getState(),
+    [isAuthenticated, isLoading],
+  )
   return <RouterProvider router={router} context={{ auth }} />
 }
 

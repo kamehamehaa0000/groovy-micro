@@ -27,13 +27,10 @@ export const MarqueeText = memo(function MarqueeText({
     if (!containerRef.current || !contentRef.current) return
     const containerWidth = containerRef.current.clientWidth
     const contentWidth = contentRef.current.scrollWidth
-    if (contentWidth > containerWidth + 2) {
-      setIsOverflowing(true)
-      setOverflowDistance(contentWidth - containerWidth + 12)
-    } else {
-      setIsOverflowing(false)
-      setOverflowDistance(0)
-    }
+    const nextOverflowing = contentWidth > containerWidth + 2
+    const nextDistance = nextOverflowing ? contentWidth - containerWidth + 12 : 0
+    setIsOverflowing((prev) => (prev === nextOverflowing ? prev : nextOverflowing))
+    setOverflowDistance((prev) => (prev === nextDistance ? prev : nextDistance))
   }
 
   useEffect(() => {
@@ -44,9 +41,6 @@ export const MarqueeText = memo(function MarqueeText({
       checkOverflow()
     })
     ro.observe(containerRef.current)
-    if (contentRef.current) {
-      ro.observe(contentRef.current)
-    }
 
     return () => ro.disconnect()
   }, [children])

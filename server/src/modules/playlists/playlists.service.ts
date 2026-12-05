@@ -220,6 +220,7 @@ export class PlaylistsService {
       console.warn(`[PlaylistsService] Redis SADD failed for created playlist save:`, err);
     }
 
+    await cacheManager.invalidateUserLibrary(userId);
     return createdPlaylist;
   }
 
@@ -231,7 +232,8 @@ export class PlaylistsService {
     playlistId: string,
     currentUserId?: string,
     shareToken?: string,
-    collabToken?: string
+    collabToken?: string,
+    trackSlice?: { offset?: number; limit?: number }
   ): Promise<PlaylistDetail> {
     const cachedData = await cacheManager.getOrSet(
       cacheKeys.social.playlist(playlistId),
@@ -441,36 +443,45 @@ export class PlaylistsService {
       };
     });
 
-    // Likes and saved state are independent Redis lookups — resolve them together.
+    const totalTracksCount = tracks.length;
+    const mosaicCoverUrls: string[] = [];
+    let totalDurationSeconds = 0;
+    for (const t of tracks) {
+      totalDurationSeconds += t.durationSeconds;
+      if (!t.isStreamable || mosaicCoverUrls.length >= 4) continue;
+      const cover = t.coverImageUrl || t.albumCoverUrl;
+      if (cover && !mosaicCoverUrls.includes(cover)) {
+        mosaicCoverUrls.push(cover);
+      }
+    }
+
+    const sliceStart = Math.max(0, trackSlice?.offset ?? 0);
+    const slicedTracks =
+      trackSlice?.offset !== undefined || trackSlice?.limit !== undefined
+        ? tracks.slice(
+            sliceStart,
+            trackSlice.limit !== undefined ? sliceStart + trackSlice.limit : undefined
+          )
+        : tracks;
+
+    // Likes and saved state are independent Redis lookups — resolve them together
+    // over only the returned tracks slice.
     const [enrichedTracksWithLikes, isSaved] = await Promise.all([
       likesCacheService.enrichSongsWithLikes(
         currentUserId,
         // Only the song IDs are needed; avoids copying the full track payload.
-        tracks.map((track) => ({ id: track.songId }))
+        slicedTracks.map((track) => ({ id: track.songId }))
       ),
       playlistsCacheService.isPlaylistSaved(currentUserId, playlistId),
     ]);
 
-    for (let i = 0; i < tracks.length; i++) {
+    for (let i = 0; i < slicedTracks.length; i++) {
       const isLiked = enrichedTracksWithLikes[i]?.isLiked ?? false;
-      tracks[i].isLiked = isLiked;
-      if (tracks[i].song) {
-        tracks[i].song.isLiked = isLiked;
+      slicedTracks[i].isLiked = isLiked;
+      if (slicedTracks[i].song) {
+        slicedTracks[i].song.isLiked = isLiked;
       }
     }
-
-    // Compute mosaic covers (first 4 unique covers from streamable/released tracks only)
-    const mosaicCoverUrls: string[] = [];
-    for (const t of tracks) {
-      if (!t.isStreamable) continue;
-      const cover = t.coverImageUrl || t.albumCoverUrl;
-      if (cover && !mosaicCoverUrls.includes(cover)) {
-        mosaicCoverUrls.push(cover);
-        if (mosaicCoverUrls.length === 4) break;
-      }
-    }
-
-    const totalDurationSeconds = tracks.reduce((acc, t) => acc + t.durationSeconds, 0);
 
     return {
       id: playlist.id,
@@ -492,9 +503,9 @@ export class PlaylistsService {
       isSaved,
       isOwner,
       isCollaborator,
-      tracksCount: tracks.length,
+      tracksCount: totalTracksCount,
       totalDurationSeconds,
-      tracks,
+      tracks: slicedTracks,
       collaborators,
       createdAt: playlist.createdAt,
       updatedAt: playlist.updatedAt,
@@ -504,6 +515,64 @@ export class PlaylistsService {
   // =========================================================================
   // 3. SEARCH & DISCOVERY (PUBLIC PLAYLISTS)
   // =========================================================================
+
+  /**
+   * Batch-fetches up to 4 distinct released mosaic cover URLs per playlist in a
+   * single window-function query instead of N correlated nested subqueries.
+   */
+  private async getPublicPlaylistMosaicMap(
+    playlistIds: string[]
+  ): Promise<Map<string, string[]>> {
+    const result = new Map<string, string[]>();
+    if (playlistIds.length === 0) return result;
+
+    const mosaicRes = await db.execute<{
+      playlist_id: string;
+      mosaic_cover_urls: string[];
+    }>(sql`
+      WITH distinct_covers AS (
+        SELECT
+          ps.playlist_id,
+          COALESCE(s.cover_image_url, a.cover_image_url) AS cover_url,
+          MIN(ps.position) AS first_position
+        FROM playlist_songs ps
+        INNER JOIN songs s ON s.id = ps.song_id
+        LEFT JOIN albums a ON a.id = s.album_id
+        WHERE ps.playlist_id IN (${sql.join(playlistIds.map((id) => sql`${id}::uuid`), sql`, `)})
+          AND s.deleted_at IS NULL
+          AND s.scope = 'GLOBAL'
+          AND COALESCE(s.cover_image_url, a.cover_image_url) IS NOT NULL
+          AND (
+            a.id IS NULL
+            OR a.status = 'PUBLISHED'
+            OR (a.status = 'SCHEDULED' AND a.scheduled_release_at <= NOW())
+          )
+        GROUP BY ps.playlist_id, COALESCE(s.cover_image_url, a.cover_image_url)
+      ),
+      ranked_covers AS (
+        SELECT
+          playlist_id,
+          cover_url,
+          first_position,
+          ROW_NUMBER() OVER (PARTITION BY playlist_id ORDER BY first_position ASC) AS rn
+        FROM distinct_covers
+      )
+      SELECT
+        playlist_id,
+        array_agg(cover_url ORDER BY first_position ASC) AS mosaic_cover_urls
+      FROM ranked_covers
+      WHERE rn <= 4
+      GROUP BY playlist_id
+    `);
+
+    const rows = Array.isArray(mosaicRes) ? mosaicRes : (mosaicRes as any).rows ?? [];
+    for (const row of rows) {
+      if (row.playlist_id && Array.isArray(row.mosaic_cover_urls)) {
+        result.set(row.playlist_id, row.mosaic_cover_urls);
+      }
+    }
+    return result;
+  }
 
   async searchPublicPlaylists(
     params: SearchPlaylistsQuery,
@@ -521,50 +590,19 @@ export class PlaylistsService {
 
     const whereClause = and(...conditions);
 
-    const tracksCountSql = sql<number>`(
-      SELECT count(*)::int
-      FROM playlist_songs
-      INNER JOIN songs ON songs.id = playlist_songs.song_id
-      WHERE playlist_songs.playlist_id = playlists.id
-        AND songs.deleted_at IS NULL
-        AND songs.scope = 'GLOBAL'
-    )`;
-
-    // Bound the mosaic to four distinct covers in playlist order. The inner
-    // aggregate still walks the playlist's ordered rows, but only four rows
-    // leave the subquery instead of every constituent cover.
-    const mosaicCoverUrlsSql = sql<string[]>`(
-      SELECT COALESCE(
-        array_agg(cover_url ORDER BY first_position),
-        ARRAY[]::text[]
-      )
-      FROM (
-        SELECT cover_url, MIN(sort_position) AS first_position
-        FROM (
-          SELECT
-            COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl}) AS cover_url,
-            ${playlistSongs.position} AS sort_position
-          FROM ${playlistSongs}
-          INNER JOIN ${songs} ON ${songs.id} = ${playlistSongs.songId}
-          LEFT JOIN ${albums} ON ${albums.id} = ${songs.albumId}
-          WHERE ${playlistSongs.playlistId} = ${playlists.id}
-            AND ${songs.deletedAt} IS NULL
-            AND ${songs.scope} = 'GLOBAL'
-            AND COALESCE(${songs.coverImageUrl}, ${albums.coverImageUrl}) IS NOT NULL
-            AND (
-              ${albums.id} IS NULL
-              OR ${albums.status} = 'PUBLISHED'
-              OR (
-                ${albums.status} = 'SCHEDULED'
-                AND ${albums.scheduledReleaseAt} <= NOW()
-              )
-            )
-        ) AS covers
-        GROUP BY cover_url
-        ORDER BY first_position
-        LIMIT 4
-      ) AS distinct_covers
-    )`;
+    const trackCountsSub =
+      sort === "tracks"
+        ? db
+            .select({
+              playlistId: playlistSongs.playlistId,
+              tracksCount: sql<number>`count(*)::int`.as("tracks_count"),
+            })
+            .from(playlistSongs)
+            .innerJoin(songs, eq(playlistSongs.songId, songs.id))
+            .where(and(isNull(songs.deletedAt), eq(songs.scope, "GLOBAL")))
+            .groupBy(playlistSongs.playlistId)
+            .as("track_counts")
+        : null;
 
     let orderByClause;
     if (sort === "recent") {
@@ -579,15 +617,16 @@ export class PlaylistsService {
             desc(playlists.savesCount),
             desc(playlists.id),
           ];
-    } else if (sort === "tracks") {
+    } else if (sort === "tracks" && trackCountsSub) {
+      const joinedCountExpr = sql<number>`COALESCE(${trackCountsSub.tracksCount}, 0)`;
       orderByClause = isAsc
         ? [
-            asc(tracksCountSql),
+            asc(joinedCountExpr),
             asc(playlists.savesCount),
             asc(playlists.id),
           ]
         : [
-            desc(tracksCountSql),
+            desc(joinedCountExpr),
             desc(playlists.savesCount),
             desc(playlists.id),
           ];
@@ -605,27 +644,78 @@ export class PlaylistsService {
           ];
     }
 
-    const [[countResult], playlistRows] = await Promise.all([
+    const baseListQuery = db
+      .select({
+        id: playlists.id,
+        ownerDisplayName: users.displayName,
+        title: playlists.title,
+        coverImageUrl: playlists.coverImageUrl,
+        ...(trackCountsSub
+          ? { tracksCount: sql<number>`COALESCE(${trackCountsSub.tracksCount}, 0)` }
+          : {}),
+      })
+      .from(playlists)
+      .innerJoin(users, eq(playlists.ownerId, users.id));
+
+    const orderedListQuery = trackCountsSub
+      ? baseListQuery.leftJoin(
+          trackCountsSub,
+          eq(playlists.id, trackCountsSub.playlistId)
+        )
+      : baseListQuery;
+
+    const [[countResult], rawPlaylistRows] = await Promise.all([
       db
         .select({ count: sql<number>`count(*)::int` })
         .from(playlists)
         .where(whereClause),
-      db
-        .select({
-          id: playlists.id,
-          ownerDisplayName: users.displayName,
-          title: playlists.title,
-          coverImageUrl: playlists.coverImageUrl,
-          mosaicCoverUrls: mosaicCoverUrlsSql,
-          tracksCount: tracksCountSql,
-        })
-        .from(playlists)
-        .innerJoin(users, eq(playlists.ownerId, users.id))
+      orderedListQuery
         .where(whereClause)
         .orderBy(...orderByClause)
         .limit(limit)
         .offset(offset),
     ]);
+
+    const playlistIds = rawPlaylistRows.map((r) => r.id);
+    const [mosaicMap, countsRows] = await Promise.all([
+      this.getPublicPlaylistMosaicMap(playlistIds),
+      trackCountsSub || playlistIds.length === 0
+        ? Promise.resolve(null)
+        : db
+            .select({
+              playlistId: playlistSongs.playlistId,
+              tracksCount: sql<number>`count(*)::int`,
+            })
+            .from(playlistSongs)
+            .innerJoin(songs, eq(playlistSongs.songId, songs.id))
+            .where(
+              and(
+                inArray(playlistSongs.playlistId, playlistIds),
+                isNull(songs.deletedAt),
+                eq(songs.scope, "GLOBAL")
+              )
+            )
+            .groupBy(playlistSongs.playlistId),
+    ]);
+
+    const tracksCountMap = new Map<string, number>();
+    if (countsRows) {
+      for (const row of countsRows) {
+        tracksCountMap.set(row.playlistId, Number(row.tracksCount));
+      }
+    }
+
+    const playlistRows = rawPlaylistRows.map((row) => ({
+      id: row.id,
+      ownerDisplayName: row.ownerDisplayName,
+      title: row.title,
+      coverImageUrl: row.coverImageUrl,
+      mosaicCoverUrls: mosaicMap.get(row.id) ?? [],
+      tracksCount:
+        "tracksCount" in row && row.tracksCount !== undefined
+          ? Number(row.tracksCount)
+          : (tracksCountMap.get(row.id) ?? 0),
+    }));
 
     const data: PublicPlaylistSummary[] =
       await playlistsCacheService.enrichPlaylistsWithSaves(playlistRows, currentUserId);
@@ -645,10 +735,13 @@ export class PlaylistsService {
   async getUserPlaylists(
     targetUserId: string,
     currentUserId?: string,
-    forSongIds: string[] = []
+    forSongIds: string[] = [],
+    pagination?: { page?: number; limit?: number }
   ): Promise<PlaylistSummary[]> {
     const isSelf = targetUserId === currentUserId;
     const conditions = [eq(playlists.ownerId, targetUserId)];
+    const safeLimit = Math.min(Math.max(1, pagination?.limit ?? 100), 200);
+    const safeOffset = (Math.max(1, pagination?.page ?? 1) - 1) * safeLimit;
 
     if (!isSelf) {
       conditions.push(eq(playlists.visibility, "PUBLIC"));
@@ -670,18 +763,17 @@ export class PlaylistsService {
         savesCount: playlists.savesCount,
         createdAt: playlists.createdAt,
         updatedAt: playlists.updatedAt,
-        tracksCount: sql<number>`(
-          SELECT count(*)::int
-          FROM playlist_songs
-          INNER JOIN songs ON songs.id = playlist_songs.song_id
-          WHERE playlist_songs.playlist_id = playlists.id
-            AND songs.deleted_at IS NULL
-        )`,
+        tracksCount: sql<number>`count(${songs.id})::int`,
       })
       .from(playlists)
       .innerJoin(users, eq(playlists.ownerId, users.id))
+      .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
+      .leftJoin(songs, and(eq(playlistSongs.songId, songs.id), isNull(songs.deletedAt)))
       .where(and(...conditions))
-      .orderBy(desc(playlists.updatedAt));
+      .groupBy(playlists.id, users.displayName, users.avatarUrl)
+      .orderBy(desc(playlists.updatedAt))
+      .limit(safeLimit)
+      .offset(safeOffset);
 
     const summaries: PlaylistSummary[] = rows.map((r) => ({
       ...r,
@@ -728,7 +820,13 @@ export class PlaylistsService {
     });
   }
 
-  async getUserSavedPlaylists(userId: string): Promise<PlaylistSummary[]> {
+  async getUserSavedPlaylists(
+    userId: string,
+    pagination?: { page?: number; limit?: number }
+  ): Promise<PlaylistSummary[]> {
+    const safeLimit = Math.min(Math.max(1, pagination?.limit ?? 100), 200);
+    const safeOffset = (Math.max(1, pagination?.page ?? 1) - 1) * safeLimit;
+
     const rows = await db
       .select({
         id: playlists.id,
@@ -745,19 +843,23 @@ export class PlaylistsService {
         savesCount: playlists.savesCount,
         createdAt: playlists.createdAt,
         updatedAt: playlists.updatedAt,
-        tracksCount: sql<number>`(
-          SELECT count(*)::int
-          FROM playlist_songs
-          INNER JOIN songs ON songs.id = playlist_songs.song_id
-          WHERE playlist_songs.playlist_id = playlists.id
-            AND songs.deleted_at IS NULL
-        )`,
+        tracksCount: sql<number>`count(${songs.id})::int`,
       })
       .from(userLibraryPlaylists)
       .innerJoin(playlists, eq(userLibraryPlaylists.playlistId, playlists.id))
       .innerJoin(users, eq(playlists.ownerId, users.id))
+      .leftJoin(playlistSongs, eq(playlists.id, playlistSongs.playlistId))
+      .leftJoin(songs, and(eq(playlistSongs.songId, songs.id), isNull(songs.deletedAt)))
       .where(eq(userLibraryPlaylists.userId, userId))
-      .orderBy(desc(userLibraryPlaylists.savedAt));
+      .groupBy(
+        playlists.id,
+        users.displayName,
+        users.avatarUrl,
+        userLibraryPlaylists.savedAt
+      )
+      .orderBy(desc(userLibraryPlaylists.savedAt))
+      .limit(safeLimit)
+      .offset(safeOffset);
 
     return rows.map((r) => ({
       ...r,
@@ -829,6 +931,7 @@ export class PlaylistsService {
       .returning();
 
     await playlistsCacheService.invalidatePlaylistCache(playlistId);
+    await playlistsCacheService.invalidateLibrariesForPlaylist(playlistId, [existing.ownerId]);
     return updated;
   }
 
@@ -842,11 +945,12 @@ export class PlaylistsService {
     if (!existing) throw new Error("Playlist not found");
     if (existing.ownerId !== userId) throw new Error("Only the playlist creator can delete it");
 
-    await playlistsCacheService.cleanupUserSavedPlaylists(playlistId);
+    const saverIds = await playlistsCacheService.cleanupUserSavedPlaylists(playlistId);
     await db.delete(playlists).where(eq(playlists.id, playlistId));
     // Drop any pins pointing at the now-deleted playlist, for every user.
     await removePinsForItem("PLAYLIST", playlistId);
     await playlistsCacheService.invalidatePlaylistCache(playlistId);
+    await cacheManager.invalidateUserLibrary(existing.ownerId, ...saverIds);
   }
 
   // =========================================================================
@@ -981,6 +1085,7 @@ export class PlaylistsService {
     await db.insert(playlistSongs).values(rows);
     await db.update(playlists).set({ updatedAt: new Date() }).where(eq(playlists.id, playlistId));
     await playlistsCacheService.invalidatePlaylistCache(playlistId);
+    await playlistsCacheService.invalidateLibrariesForPlaylist(playlistId, [playlist.ownerId]);
 
     return { addedCount: toAdd.length, skippedCount };
   }
@@ -1046,6 +1151,7 @@ export class PlaylistsService {
 
     await db.update(playlists).set({ updatedAt: new Date() }).where(eq(playlists.id, playlistId));
     await playlistsCacheService.invalidatePlaylistCache(playlistId);
+    await playlistsCacheService.invalidateLibrariesForPlaylist(playlistId, [playlist.ownerId]);
 
     const removedSongIds = new Set(removed.map((row) => row.songId));
     return {
@@ -1100,6 +1206,7 @@ export class PlaylistsService {
     await db.delete(playlistSongs).where(eq(playlistSongs.id, entryId));
     await db.update(playlists).set({ updatedAt: new Date() }).where(eq(playlists.id, playlistId));
     await playlistsCacheService.invalidatePlaylistCache(playlistId);
+    await playlistsCacheService.invalidateLibrariesForPlaylist(playlistId, [playlist.ownerId]);
   }
 
   /**
@@ -1514,5 +1621,6 @@ export class PlaylistsService {
       );
 
     await playlistsCacheService.invalidatePlaylistCache(playlistId);
+    await playlistsCacheService.invalidateLibrariesForPlaylist(playlistId, [ownerId, targetUserId]);
   }
 }

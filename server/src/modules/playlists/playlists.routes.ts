@@ -9,6 +9,8 @@ import {
   reorderTracksSchema,
   searchPlaylistsQuerySchema,
   playlistMembershipQuerySchema,
+  playlistListQuerySchema,
+  playlistDetailQuerySchema,
   joinCollaborationSchema,
 } from "./playlists.schemas";
 
@@ -100,7 +102,11 @@ export const playlistsRoutes: FastifyPluginAsync = async (fastify) => {
       const userPlaylists = await playlistsService.getUserPlaylists(
         request.user.id,
         request.user.id,
-        parseResult.data.songIds
+        parseResult.data.songIds,
+        {
+          page: parseResult.data.page,
+          limit: parseResult.data.limit,
+        }
       );
       return reply.status(200).send({ playlists: userPlaylists });
     }
@@ -127,7 +133,20 @@ export const playlistsRoutes: FastifyPluginAsync = async (fastify) => {
     "/saved",
     { preHandler: [requireAuth] },
     async (request, reply) => {
-      const saved = await playlistsService.getUserSavedPlaylists(request.user.id);
+      const parseResult = playlistListQuerySchema.safeParse(request.query);
+      if (!parseResult.success) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: "Bad Request",
+          message: "Invalid query parameters",
+          errors: parseResult.error.flatten().fieldErrors,
+        });
+      }
+
+      const saved = await playlistsService.getUserSavedPlaylists(
+        request.user.id,
+        parseResult.data
+      );
       return reply.status(200).send({ playlists: saved });
     }
   );
@@ -145,14 +164,25 @@ export const playlistsRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [optionalAuth] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const { shareToken, collabToken } = request.query as { shareToken?: string; collabToken?: string };
+      const parseQuery = playlistDetailQuerySchema.safeParse(request.query);
+      if (!parseQuery.success) {
+        return reply.status(400).send({
+          statusCode: 400,
+          error: "Bad Request",
+          message: "Invalid query parameters",
+          errors: parseQuery.error.flatten().fieldErrors,
+        });
+      }
+
+      const { shareToken, collabToken, offset, limit } = parseQuery.data;
 
       try {
         const playlist = await playlistsService.getPlaylistById(
           id,
           request.user?.id,
           shareToken,
-          collabToken
+          collabToken,
+          { offset, limit }
         );
         return reply.status(200).send(playlist);
       } catch (err: any) {

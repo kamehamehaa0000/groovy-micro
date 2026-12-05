@@ -1,4 +1,4 @@
-import { createFileRoute, Link } from '@tanstack/react-router'
+import { createFileRoute, Link, redirect } from '@tanstack/react-router'
 import { useState } from 'react'
 import type { ReactNode, CSSProperties } from 'react'
 import {
@@ -53,6 +53,11 @@ import {
 import { SectionTitle } from '../Components/ui/SectionTitle'
 
 export const Route = createFileRoute('/dev/design')({
+  beforeLoad: () => {
+    if (import.meta.env.PROD) {
+      throw redirect({ to: '/' })
+    }
+  },
   component: DesignPlayground,
 })
 

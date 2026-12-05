@@ -92,7 +92,7 @@ export const SongActionMenu = memo(function SongActionMenu({
   const setNowPlayingExpanded = usePlayerStore((s) => s.setNowPlayingExpanded)
   const activeJamRoom = useJamStore((s) => s.activeRoom)
   const addToJamQueue = useJamStore((s) => s.addToJamQueue)
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const likedSongIds = useLikesStore((s) => s.likedSongIds)
   const toggleSongLike = useLikesStore((s) => s.toggleSongLike)
 

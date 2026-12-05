@@ -304,6 +304,7 @@ function PlaylistDetailComponent() {
     try {
       const res = await playlistsApi.clonePlaylist(playlist.id, shareToken)
       hydratePlaylists([{ id: res.playlist.id, isSaved: true }])
+      useLibraryStore.getState().invalidate()
       showToast(`Cloned into "${res.playlist.title}"`, 'success')
       navigate({ to: '/playlists/$id', params: { id: res.playlist.id } })
     } catch (err: any) {
@@ -409,9 +410,15 @@ function PlaylistDetailComponent() {
       await playlistsApi.removeTrack(playlist.id, entryId)
       queryClient.setQueryData<PlaylistDetail>(queryKey, (prev) =>
         prev
-          ? { ...prev, tracks: prev.tracks.filter((t) => t.id !== entryId) }
+          ? {
+              ...prev,
+              tracks: prev.tracks.filter((t) => t.id !== entryId),
+              tracksCount: Math.max(0, (prev.tracksCount ?? prev.tracks.length) - 1),
+            }
           : prev,
       )
+      useLibraryStore.getState().updatePlaylistTracksCount(playlist.id, -1)
+      useLibraryStore.getState().invalidate()
       showToast('Track removed from playlist', 'info')
     } catch (err: any) {
       showToast(err.message || 'Failed to remove track', 'error')
@@ -482,6 +489,7 @@ function PlaylistDetailComponent() {
       setSelectedSongIds([])
       setSongSearchQuery('')
       await queryClient.invalidateQueries({ queryKey })
+      useLibraryStore.getState().invalidate()
       showToast('Track(s) added successfully', 'success')
     } catch (err: any) {
       setAddTrackError(err.message || 'Failed to add tracks')
@@ -515,6 +523,7 @@ function PlaylistDetailComponent() {
         prev ? { ...prev, coverImageUrl: publicUrl } : prev,
       )
       updateEditForm({ coverUrl: publicUrl })
+      useLibraryStore.getState().invalidate()
       showToast('Playlist artwork updated!', 'success')
       setIsCropModalOpen(false)
       setCropImageFile(null)
@@ -534,6 +543,7 @@ function PlaylistDetailComponent() {
         prev ? { ...prev, coverImageUrl: null } : prev,
       )
       updateEditForm({ coverUrl: null })
+      useLibraryStore.getState().invalidate()
       showToast('Reverted to dynamic track mosaic', 'info')
     } catch (err: any) {
       showToast(err.message || 'Failed to revert artwork', 'error')
@@ -559,6 +569,7 @@ function PlaylistDetailComponent() {
         prev ? { ...prev, ...updated } : prev,
       )
       setIsSettingsModalOpen(false)
+      useLibraryStore.getState().invalidate()
       showToast('Playlist settings updated', 'success')
     } catch (err: any) {
       showToast(err.message || 'Failed to update playlist', 'error')

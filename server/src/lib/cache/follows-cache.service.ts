@@ -170,6 +170,7 @@ export class FollowsCacheService {
     if (artist.userId) {
       await cacheManager.invalidateSelfArtist(artist.userId);
     }
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       following: true,
@@ -231,6 +232,7 @@ export class FollowsCacheService {
     if (artist?.userId) {
       await cacheManager.invalidateSelfArtist(artist.userId);
     }
+    await cacheManager.invalidateUserLibrary(userId);
 
     return {
       following: false,

@@ -28,7 +28,7 @@ export function MobileMiniPlayer() {
   // Likes
   const likedSongIds = useLikesStore((s) => s.likedSongIds)
   const toggleSongLike = useLikesStore((s) => s.toggleSongLike)
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { openAuthModal } = useAuthModalStore()
 
   // Touch & Swipe state

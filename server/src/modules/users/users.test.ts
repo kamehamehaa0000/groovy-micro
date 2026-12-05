@@ -243,7 +243,11 @@ async function runTests() {
   if (anonProfileData.relationship !== "NONE") {
     throw new Error(`Expected relationship=NONE for anonymous requester, got ${anonProfileData.relationship}`);
   }
-  console.log("   ✅ Status 200 OK: Anonymous profile request returned relationship=NONE\n");
+  const publicProfileTtl = await redis.ttl(cacheKeys.users.publicProfile(userId));
+  if (publicProfileTtl <= 0 || publicProfileTtl > 60) {
+    throw new Error(`Expected public profile cache TTL in (0, 60], got ${publicProfileTtl}`);
+  }
+  console.log(`   ✅ Status 200 OK: Anonymous profile request returned relationship=NONE (cached TTL=${publicProfileTtl}s)\n`);
 
   // 10. Test Public User Library (GET /api/v1/users/:id/library) with PUBLIC privacy
   console.log("🔟 Testing Public User Library (GET /api/v1/users/:id/library) with PUBLIC privacy...");
@@ -469,6 +473,7 @@ async function runTests() {
           cacheKeys.social.userFollowers(uId),
           cacheKeys.social.incomingRequests(uId),
           cacheKeys.profile.self(uId),
+          cacheKeys.users.publicProfile(uId),
           cacheKeys.auth.suspended(uId),
         );
       }

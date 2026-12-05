@@ -68,8 +68,24 @@ export const searchPlaylistsQuerySchema = z.object({
 
 export type SearchPlaylistsQuery = z.infer<typeof searchPlaylistsQuerySchema>;
 
+export const playlistListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
+export type PlaylistListQuery = z.infer<typeof playlistListQuerySchema>;
+
+export const playlistDetailQuerySchema = z.object({
+  shareToken: z.string().optional(),
+  collabToken: z.string().optional(),
+  offset: z.coerce.number().int().min(0).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+});
+
+export type PlaylistDetailQuery = z.infer<typeof playlistDetailQuerySchema>;
+
 /**
- * `GET /me?songIds=a,b,c` — optional membership probe.
+ * `GET /me?songIds=a,b,c` — optional membership probe + pagination.
  * Accepts a comma-separated list so the client can hydrate "already added"
  * state for a batch of tracks in the same request that loads the playlists.
  */
@@ -90,6 +106,8 @@ export const playlistMembershipQuerySchema = z.object({
         .array(z.string().uuid("Invalid song ID"))
         .max(100, "Cannot check more than 100 songs in a single request")
     ),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 
 export type PlaylistMembershipQuery = z.infer<typeof playlistMembershipQuerySchema>;

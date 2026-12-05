@@ -202,8 +202,9 @@ export class PlaylistsCacheService {
       console.warn(`[PlaylistsCacheService] Redis SADD failed for ${key}:`, err);
     }
 
-    // Invalidate playlist cache
+    // Invalidate playlist & user library caches
     await this.invalidatePlaylistCache(playlistId);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return { saved: true, savesCount: updatedCount };
   }
@@ -272,8 +273,9 @@ export class PlaylistsCacheService {
       await removePinForUser(userId, "PLAYLIST", playlistId);
     }
 
-    // Invalidate playlist cache
+    // Invalidate playlist & user library caches
     await this.invalidatePlaylistCache(playlistId);
+    await cacheManager.invalidateUserLibrary(userId);
 
     return { saved: false, savesCount: updatedCount };
   }
@@ -310,9 +312,36 @@ export class PlaylistsCacheService {
   }
 
   /**
-   * Cleans up deleted playlist ID from Redis saved sets of all users who had saved it.
+   * Invalidates `/library/me` caches for everyone who saved a playlist plus any
+   * additional affected user IDs (e.g. playlist owner).
    */
-  async cleanupUserSavedPlaylists(playlistId: string): Promise<void> {
+  async invalidateLibrariesForPlaylist(
+    playlistId: string,
+    extraUserIds: Array<string | null | undefined> = []
+  ): Promise<void> {
+    try {
+      const rows = await db
+        .select({ userId: userLibraryPlaylists.userId })
+        .from(userLibraryPlaylists)
+        .where(eq(userLibraryPlaylists.playlistId, playlistId));
+
+      await cacheManager.invalidateUserLibrary(
+        ...extraUserIds,
+        ...rows.map((r) => r.userId)
+      );
+    } catch (err) {
+      console.warn(
+        `[PlaylistsCacheService] Library invalidation failed for playlist ${playlistId}:`,
+        err
+      );
+    }
+  }
+
+  /**
+   * Cleans up deleted playlist ID from Redis saved sets of all users who had saved it.
+   * Returns affected saver user IDs so callers can also drop their library caches.
+   */
+  async cleanupUserSavedPlaylists(playlistId: string): Promise<string[]> {
     try {
       const savedUsers = await db
         .select({ userId: userLibraryPlaylists.userId })
@@ -331,8 +360,11 @@ export class PlaylistsCacheService {
           // ignore redis connection error
         }
       }
+
+      return savedUsers.map((r) => r.userId);
     } catch (err) {
       console.warn(`[PlaylistsCacheService] Failed to clean up user saved sets for playlist ${playlistId}:`, err);
+      return [];
     }
   }
 }

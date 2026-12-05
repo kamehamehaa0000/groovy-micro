@@ -798,6 +798,49 @@ async function runArtistTests() {
     }
     console.log("   ✅ sort=listeners returned correctly ordered listeners list\n");
 
+    // 9i. Overview cache hydration & follower-sorted directory join check
+    console.log("9️⃣i Testing Overview Cache Hydration & Followers-Sort Directory...");
+    const overviewAnonRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/artists/helene-vane/overview",
+    });
+    if (overviewAnonRes.statusCode !== 200) {
+      throw new Error(`Expected 200 for anonymous artist overview, got ${overviewAnonRes.statusCode}: ${overviewAnonRes.body}`);
+    }
+    const overviewTtl = await redis.ttl(cacheKeys.catalog.artistOverview(artist1Id));
+    if (overviewTtl <= 0) {
+      throw new Error(`Expected overview cache TTL > 0, got ${overviewTtl}`);
+    }
+    const overviewViewerRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/artists/helene-vane/overview",
+      headers: { authorization: `Bearer ${listener2.tokens.accessToken}` },
+    });
+    if (overviewViewerRes.statusCode !== 200) {
+      throw new Error(`Expected 200 for viewer artist overview, got ${overviewViewerRes.statusCode}`);
+    }
+    const sortFollowersRes = await app.inject({
+      method: "GET",
+      url: "/api/v1/artists?scope=GLOBAL&sort=followers&limit=50",
+    });
+    if (sortFollowersRes.statusCode !== 200) {
+      throw new Error(`Expected 200 for sort=followers, got ${sortFollowersRes.statusCode}: ${sortFollowersRes.body}`);
+    }
+    const sortFollowersData = JSON.parse(sortFollowersRes.body);
+    const followerCounts = sortFollowersData.data.map((a: any) => a.followersCount);
+    for (let i = 0; i < followerCounts.length - 1; i++) {
+      if (followerCounts[i] < followerCounts[i + 1]) {
+        throw new Error(`Artists not sorted by followersCount desc: ${followerCounts[i]} before ${followerCounts[i + 1]}`);
+      }
+    }
+    await redis.del(
+      cacheKeys.catalog.artistOverview(artist1Id),
+      cacheKeys.catalog.artistOverviewSlug("helene-vane"),
+      cacheKeys.catalog.artist(artist1Id),
+      cacheKeys.catalog.artistSlug("helene-vane")
+    );
+    console.log("   ✅ Overview cache hit + viewer hydration + sort=followers verified\n");
+
     // Clean up test personal artists
     await db.delete(artistProfiles).where(inArray(artistProfiles.id, [personalArtist1.id, personalArtist2.id]));
 

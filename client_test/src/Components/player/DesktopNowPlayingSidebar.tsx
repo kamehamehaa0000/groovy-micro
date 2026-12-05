@@ -43,7 +43,7 @@ export function DesktopNowPlayingSidebar({
   const toggleSongLike = useLikesStore((s) => s.toggleSongLike)
   const followedArtistIds = useFollowsStore((s) => s.followedArtistIds)
   const toggleFollow = useFollowsStore((s) => s.toggleFollow)
-  const { isAuthenticated } = useAuthStore()
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const { openAuthModal } = useAuthModalStore()
 
   const [artistDetails, setArtistDetails] = useState<ArtistProfile | null>(null)

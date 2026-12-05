@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useAuthStore } from '../../../stores/auth.store'
 import { catalogApi } from '../../../lib/catalog.api'
 import type { TrashCounts } from '../../../lib/catalog.api'
 import type { Album, Song, ReleaseVisibility } from '../../../types/catalog'
@@ -8,7 +7,6 @@ import { notify } from '../../../lib/toast'
 import type { ReleaseDeleteRequest, DetachCutRequest } from '../studio.types'
 
 export function useReleases() {
-  const user = useAuthStore((s) => s.user)
   const queryClient = useQueryClient()
 
   // Soft Delete Confirmation State (Modal)
@@ -36,12 +34,12 @@ export function useReleases() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [visibilityMenuId])
 
-  // The artist's releases are a query: the studio keeps them while you work in
-  // another tab, and a mutation only refreshes the list.
+  // Releases are seeded by `catalogApi.getStudioOverview()` on studio mount; keep
+  // this query cacheable without triggering a duplicate mount-time network fetch.
   const releasesQuery = useQuery({
     queryKey: ['studio', 'releases'],
     queryFn: () => catalogApi.getStudioReleases(false),
-    enabled: !!user && (user.role === 'ARTIST' || user.role === 'ADMIN'),
+    enabled: false,
   })
 
   const albums = releasesQuery.data?.albums ?? []
