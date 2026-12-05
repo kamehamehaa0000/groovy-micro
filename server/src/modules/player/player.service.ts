@@ -1,10 +1,13 @@
-import { eq, desc, sql, and, or, isNull, lt } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { eq, desc, sql, and, or, isNull, lt, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import { redis } from "../../db/redis";
 import { listeningHistory, songs, albums, artistProfiles, users, userFollows } from "../../db/schema";
 import { cacheKeys } from "../../lib/cache/keys";
 import { cacheManager } from "../../lib/cache";
+import { isAlbumReleasedCondition, isPublicLiveSongCondition } from "../../lib/visibility";
 import type {
+  PlayerTrack,
   SavePlayerStateInput,
   PlayerStateSnapshot,
   PlayerHeartbeatInput,
@@ -41,6 +44,12 @@ import { publishPlayerEvent } from "./player.events";
  * length as the old single-device lease it replaces as the source of truth.
  */
 const SPEAKER_HOLD_MS = 35_000;
+const SESSION_LOCK_TTL_SECONDS = 5;
+const HEARTBEAT_META_TTL_SECONDS = 60;
+const RELEASE_LOCK_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+
+type CanonicalPlayerTrack = Omit<PlayerTrack, "isLiked">;
 
 export class PlayerService {
   private readonly STATE_TTL_SECONDS = 86400 * 7; // 7 days retention
@@ -49,6 +58,207 @@ export class PlayerService {
   private readonly SESSION_TTL_SECONDS = 86400 * 7; // Groovy Connect session retention
   private readonly QUEUE_TTL_SECONDS = 86400 * 7; // Groovy Connect queue retention
   private readonly DEVICE_REGISTRY_PRUNE_MS = 86400 * 30 * 1000; // forget devices after 30 idle days
+
+  /** Serializes per-account session mutations across requests and timers. */
+  private async withSessionLock<T>(
+    userId: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const lockKey = cacheKeys.player.sessionLock(userId);
+    const lockToken = randomUUID();
+    let acquired = false;
+
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        const res = await redis.set(
+          lockKey,
+          lockToken,
+          "EX",
+          SESSION_LOCK_TTL_SECONDS,
+          "NX"
+        );
+        if (res === "OK") {
+          acquired = true;
+          break;
+        }
+      } catch {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 15)));
+    }
+
+    try {
+      return await fn();
+    } finally {
+      if (acquired) {
+        await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken).catch(() => {});
+      }
+    }
+  }
+
+  private isPlayableSongCondition(userId: string) {
+    return and(
+      isNull(songs.deletedAt),
+      or(
+        and(eq(songs.scope, "PERSONAL"), eq(songs.uploaderUserId, userId)),
+        and(
+          eq(songs.scope, "GLOBAL"),
+          eq(artistProfiles.userId, userId),
+          or(isNull(songs.albumId), isNull(albums.deletedAt))
+        ),
+        isPublicLiveSongCondition(),
+        and(
+          eq(songs.scope, "GLOBAL"),
+          isNull(albums.deletedAt),
+          eq(albums.scope, "GLOBAL"),
+          eq(albums.visibility, "UNLISTED"),
+          isAlbumReleasedCondition()
+        )
+      )
+    );
+  }
+
+  private async fetchPlayableTracksByIds(
+    userId: string,
+    songIds: string[]
+  ): Promise<Map<string, CanonicalPlayerTrack>> {
+    const uniqueIds = Array.from(new Set(songIds.filter(Boolean)));
+    const result = new Map<string, CanonicalPlayerTrack>();
+    if (uniqueIds.length === 0) return result;
+
+    const rows = await db
+      .select({
+        id: songs.id,
+        title: songs.title,
+        artistId: artistProfiles.id,
+        artistName: artistProfiles.stageName,
+        artistSlug: artistProfiles.slug,
+        albumId: albums.id,
+        albumTitle: albums.title,
+        coverImageUrl: songs.coverImageUrl,
+        albumCoverImageUrl: albums.coverImageUrl,
+        durationSeconds: songs.durationSeconds,
+        audioUrl: songs.audioUrl,
+        hlsManifestUrl: songs.hlsManifestUrl,
+        rawAudioKey: songs.rawAudioKey,
+        isExplicit: songs.isExplicit,
+        primaryGenre: songs.primaryGenre,
+        subGenre: songs.subGenre,
+        moods: songs.moods,
+        tags: songs.tags,
+        bpm: songs.bpm,
+        musicalKey: songs.musicalKey,
+        energy: songs.energy,
+      })
+      .from(songs)
+      .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
+      .where(and(inArray(songs.id, uniqueIds), this.isPlayableSongCondition(userId)));
+
+    for (const row of rows) {
+      result.set(row.id, {
+        id: row.id,
+        title: row.title,
+        artistId: row.artistId,
+        artistName: row.artistName,
+        artistSlug: row.artistSlug ?? undefined,
+        albumId: row.albumId ?? null,
+        albumTitle: row.albumTitle ?? null,
+        coverImageUrl: row.coverImageUrl ?? row.albumCoverImageUrl ?? null,
+        durationSeconds: row.durationSeconds ?? 0,
+        audioUrl: row.audioUrl ?? null,
+        hlsManifestUrl: row.hlsManifestUrl ?? null,
+        rawAudioKey: row.rawAudioKey ?? null,
+        isExplicit: row.isExplicit ?? false,
+        primaryGenre: row.primaryGenre ?? null,
+        subGenre: row.subGenre ?? null,
+        moods: Array.isArray(row.moods) ? (row.moods as string[]) : undefined,
+        tags: Array.isArray(row.tags) ? (row.tags as string[]) : undefined,
+        bpm: row.bpm ?? null,
+        musicalKey: row.musicalKey ?? null,
+        energy: row.energy ?? null,
+      });
+    }
+
+    return result;
+  }
+
+  private mergeAuthoritativeTrack(
+    clientTrack: PlayerTrack,
+    canonical: CanonicalPlayerTrack
+  ): PlayerTrack {
+    return {
+      ...canonical,
+      isLiked: clientTrack.isLiked,
+    };
+  }
+
+  private async getUserActivityPrefs(userId: string): Promise<{
+    listeningActivityPrivacy: string;
+    lockerIncludeInRecentlyPlayed: boolean;
+  } | null> {
+    const cacheKey = cacheKeys.player.privacy(userId);
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) {
+      try {
+        return JSON.parse(cached) as {
+          listeningActivityPrivacy: string;
+          lockerIncludeInRecentlyPlayed: boolean;
+        };
+      } catch {
+        // Fall through to DB lookup
+      }
+    }
+
+    const [userRecord] = await db
+      .select({
+        listeningActivityPrivacy: users.listeningActivityPrivacy,
+        lockerIncludeInRecentlyPlayed: users.lockerIncludeInRecentlyPlayed,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    if (!userRecord) return null;
+
+    await redis
+      .set(cacheKey, JSON.stringify(userRecord), "EX", HEARTBEAT_META_TTL_SECONDS)
+      .catch(() => {});
+
+    return userRecord;
+  }
+
+  private async getSongScope(songId: string): Promise<string | null> {
+    const cacheKey = cacheKeys.player.songMeta(songId);
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached) as { scope?: string };
+        if (parsed.scope) return parsed.scope;
+      } catch {
+        // Fall through to DB lookup
+      }
+    }
+
+    const [songRecord] = await db
+      .select({ scope: songs.scope })
+      .from(songs)
+      .where(and(eq(songs.id, songId), isNull(songs.deletedAt)))
+      .limit(1);
+
+    if (!songRecord) return null;
+
+    await redis
+      .set(
+        cacheKey,
+        JSON.stringify({ scope: songRecord.scope }),
+        "EX",
+        HEARTBEAT_META_TTL_SECONDS
+      )
+      .catch(() => {});
+
+    return songRecord.scope;
+  }
 
   /**
    * Retrieves current cross-device player state snapshot (<1ms Redis lookup).
@@ -72,56 +282,104 @@ export class PlayerService {
     userId: string,
     input: SavePlayerStateInput
   ): Promise<PlayerStateSnapshot> {
-    const now = Date.now();
-    const key = cacheKeys.player.state(userId);
+    const idsToCheck = [
+      ...(input.currentTrack ? [input.currentTrack.id] : []),
+      ...input.userQueue.map((t) => t.id),
+      ...input.contextQueue.map((t) => t.id),
+    ];
+    const trackMap = await this.fetchPlayableTracksByIds(userId, idsToCheck);
 
-    const snapshot: PlayerStateSnapshot = {
-      ...input,
-      userId,
-      updatedAt: new Date(now).toISOString(),
-    };
+    let sanitizedCurrentTrack: PlayerTrack | null = null;
+    if (input.currentTrack) {
+      const canonical = trackMap.get(input.currentTrack.id);
+      if (!canonical) {
+        const err = new Error("Track not found or unavailable") as Error & {
+          statusCode: number;
+        };
+        err.statusCode = 404;
+        throw err;
+      }
+      sanitizedCurrentTrack = this.mergeAuthoritativeTrack(
+        input.currentTrack,
+        canonical
+      );
+    }
 
-    // 1. LEGACY mirror: keeps `GET /state` and older clients working unchanged
-    //    while the Groovy Connect session takes over as the canonical store.
-    await redis.set(key, JSON.stringify(snapshot), "EX", this.STATE_TTL_SECONDS);
+    const sanitizedUserQueue = input.userQueue.flatMap((t) => {
+      const canonical = trackMap.get(t.id);
+      return canonical ? [this.mergeAuthoritativeTrack(t, canonical)] : [];
+    });
 
-    // 2. Groovy Connect session: content (track + context) and the needle.
-    //    `isPlaying` is deliberately left to the heartbeat, which is the only
-    //    thing that actually knows whether audio is flowing.
-    const session = (await this.getSession(userId)) ?? this.emptySession(userId, now);
-    session.playback.track = (input.currentTrack as PlayerSession["playback"]["track"]) ?? null;
-    session.playback.positionMs = Math.round((input.playbackPosition ?? 0) * 1000);
-    session.playback.positionUpdatedAt = now;
-    session.playback.durationMs = (input.currentTrack?.durationSeconds ?? 0) * 1000;
-    session.context = {
-      uri: input.contextUri ?? null,
-      title: input.contextTitle ?? null,
-      index: input.contextIndex ?? 0,
-      shuffle: input.isShuffle ?? false,
-      repeat: input.repeatMode ?? "off",
-    };
-    session.revision += 1;
-    await this.writeSession(session);
+    const sanitizedContextQueue: PlayerTrack[] = [];
+    let adjustedContextIndex = 0;
+    const rawContextIndex = input.contextIndex ?? 0;
+    input.contextQueue.forEach((t, idx) => {
+      const canonical = trackMap.get(t.id);
+      if (!canonical) return;
+      if (idx < rawContextIndex) adjustedContextIndex += 1;
+      sanitizedContextQueue.push(this.mergeAuthoritativeTrack(t, canonical));
+    });
+    const finalContextIndex =
+      sanitizedContextQueue.length > 0
+        ? Math.min(adjustedContextIndex, sanitizedContextQueue.length - 1)
+        : 0;
 
-    // 3. The queue is split out so the 10s position tick stays a tiny write.
-    await redis.set(
-      cacheKeys.player.queue(userId),
-      JSON.stringify({
-        userQueue: input.userQueue,
-        contextQueue: input.contextQueue,
-        contextIndex: input.contextIndex,
-        revision: session.revision,
-      }),
-      "EX",
-      this.QUEUE_TTL_SECONDS
-    );
+    return this.withSessionLock(userId, async () => {
+      const now = Date.now();
+      const key = cacheKeys.player.state(userId);
 
-    // 4. Tell every other device on the account what is now playing, so a
-    //    Remote's "Playing on {device}" strip and mini-player stay truthful
-    //    without polling (design doc §6).
-    await this.publishSessionState(userId, session);
+      const snapshot: PlayerStateSnapshot = {
+        ...input,
+        currentTrack: sanitizedCurrentTrack,
+        userQueue: sanitizedUserQueue,
+        contextQueue: sanitizedContextQueue,
+        contextIndex: finalContextIndex,
+        userId,
+        updatedAt: new Date(now).toISOString(),
+      };
 
-    return snapshot;
+      // 1. LEGACY mirror: keeps `GET /state` and older clients working unchanged
+      //    while the Groovy Connect session takes over as the canonical store.
+      await redis.set(key, JSON.stringify(snapshot), "EX", this.STATE_TTL_SECONDS);
+
+      // 2. Groovy Connect session: content (track + context) and the needle.
+      //    `isPlaying` is deliberately left to the heartbeat, which is the only
+      //    thing that actually knows whether audio is flowing.
+      const session = (await this.getSession(userId)) ?? this.emptySession(userId, now);
+      session.playback.track = sanitizedCurrentTrack ?? null;
+      session.playback.positionMs = Math.round((input.playbackPosition ?? 0) * 1000);
+      session.playback.positionUpdatedAt = now;
+      session.playback.durationMs = (sanitizedCurrentTrack?.durationSeconds ?? 0) * 1000;
+      session.context = {
+        uri: input.contextUri ?? null,
+        title: input.contextTitle ?? null,
+        index: finalContextIndex,
+        shuffle: input.isShuffle ?? false,
+        repeat: input.repeatMode ?? "off",
+      };
+      session.revision += 1;
+      await this.writeSession(session);
+
+      // 3. The queue is split out so the 10s position tick stays a tiny write.
+      await redis.set(
+        cacheKeys.player.queue(userId),
+        JSON.stringify({
+          userQueue: sanitizedUserQueue,
+          contextQueue: sanitizedContextQueue,
+          contextIndex: finalContextIndex,
+          revision: session.revision,
+        }),
+        "EX",
+        this.QUEUE_TTL_SECONDS
+      );
+
+      // 4. Tell every other device on the account what is now playing, so a
+      //    Remote's "Playing on {device}" strip and mini-player stay truthful
+      //    without polling (design doc §6).
+      await this.publishSessionState(userId, session);
+
+      return snapshot;
+    });
   }
 
   /**
@@ -235,27 +493,16 @@ export class PlayerService {
     // 3. Update public listening presence (evicted automatically if paused, after 45s, or if privacy is OFF)
     const presenceKey = cacheKeys.player.presence(userId);
     if (!input.isPaused && input.songId) {
-      // Check user privacy setting
-      const [userRecord] = await db
-        .select({
-          listeningActivityPrivacy: users.listeningActivityPrivacy,
-          lockerIncludeInRecentlyPlayed: users.lockerIncludeInRecentlyPlayed,
-        })
-        .from(users)
-        .where(eq(users.id, userId));
+      // Check cached user privacy setting
+      const userRecord = await this.getUserActivityPrefs(userId);
 
       let shouldSuppressPresence =
         userRecord && userRecord.listeningActivityPrivacy === "OFF";
 
       // If user opted out of showing personal locker songs in recently played / friend activity
       if (!shouldSuppressPresence && userRecord?.lockerIncludeInRecentlyPlayed === false) {
-        const [songRecord] = await db
-          .select({ scope: songs.scope })
-          .from(songs)
-          .where(eq(songs.id, input.songId))
-          .limit(1);
-
-        if (songRecord?.scope === "PERSONAL") {
+        const scope = await this.getSongScope(input.songId);
+        if (scope === "PERSONAL") {
           shouldSuppressPresence = true;
         }
       }
@@ -309,27 +556,70 @@ export class PlayerService {
    * 2. Inserts durable listening record in PostgreSQL listening_history.
    */
   async recordPlayTelemetry(
-    userId: string | null,
+    userId: string,
     input: TelemetryPlayInput
-  ): Promise<{ success: boolean }> {
-    // 1. Atomic in-memory Redis increment (only if play qualifies)
+  ): Promise<{ success: boolean; counted?: boolean; deduplicated?: boolean; reason?: string }> {
+    const [song] = await db
+      .select({
+        id: songs.id,
+        durationSeconds: songs.durationSeconds,
+      })
+      .from(songs)
+      .innerJoin(artistProfiles, eq(songs.artistId, artistProfiles.id))
+      .leftJoin(albums, eq(songs.albumId, albums.id))
+      .where(and(eq(songs.id, input.songId), this.isPlayableSongCondition(userId)))
+      .limit(1);
+
+    if (!song) {
+      return { success: false, reason: "SONG_NOT_FOUND" };
+    }
+
+    let counted = false;
+
+    // 1. Atomic in-memory Redis increment (only if play qualifies and passes anti-spam cooldown)
     if (input.countPlay !== false) {
+      const minQualifiedSeconds =
+        song.durationSeconds > 0 && song.durationSeconds < 30
+          ? Math.max(1, Math.floor(song.durationSeconds * 0.5))
+          : 10;
+
+      if (input.durationListenedSeconds < minQualifiedSeconds) {
+        return { success: true, counted: false };
+      }
+
+      const cooldownSeconds = Math.max(
+        15,
+        Math.min(
+          180,
+          song.durationSeconds > 0 ? Math.floor(song.durationSeconds * 0.5) : 30
+        )
+      );
+      const cooldownRes = await redis.set(
+        cacheKeys.telemetry.playCooldown(userId, input.songId),
+        "1",
+        "EX",
+        cooldownSeconds,
+        "NX"
+      );
+      if (cooldownRes === null) {
+        return { success: true, counted: false, deduplicated: true };
+      }
+
       await redis.hincrby(cacheKeys.telemetry.songPlaysBuffer(), input.songId, 1);
+      counted = true;
     }
 
     // 2. Durable user history record
-    if (userId) {
-      await db.insert(listeningHistory).values({
-        userId,
-        songId: input.songId,
-        durationListenedSeconds: input.durationListenedSeconds,
-        completed: input.completed,
-        skipped: input.skipped ?? false,
-        skipDurationSeconds: input.skipDurationSeconds ?? null,
-      });
-    }
+    await db.insert(listeningHistory).values({
+      userId,
+      songId: input.songId,
+      durationListenedSeconds: input.durationListenedSeconds,
+      completed: input.completed,
+      skipped: input.skipped ?? false,
+      skipDurationSeconds: input.skipDurationSeconds ?? null,
+    });
 
-    return { success: true };
+    return { success: true, counted };
   }
 
   /**
@@ -430,7 +720,11 @@ export class PlayerService {
       filter?: "all" | "completed" | "personal";
     } = {}
   ) {
-    const limit = Math.min(Math.max(options.limit ?? 50, 1), 100);
+    const rawLimit =
+      typeof options.limit === "number" && Number.isFinite(options.limit)
+        ? Math.trunc(options.limit)
+        : 50;
+    const limit = Math.min(Math.max(rawLimit, 1), 100);
     const cursor = options.cursor ? new Date(options.cursor) : null;
     const filter = options.filter ?? "all";
 
@@ -524,26 +818,54 @@ export class PlayerService {
     const allCounts = await redis.hgetall(key);
     if (!allCounts || Object.keys(allCounts).length === 0) return 0;
 
-    let totalFlushed = 0;
+    const pending: Array<{ songId: string; increment: number }> = [];
     for (const [songId, countStr] of Object.entries(allCounts)) {
       const increment = parseInt(countStr, 10);
       if (Number.isFinite(increment) && increment > 0) {
-        const remaining = await redis.hincrby(key, songId, -increment);
-        if (remaining <= 0) {
-          await redis.hdel(key, songId);
-        }
-        await db
-          .update(songs)
-          .set({
-            playsCount: sql`${songs.playsCount} + ${increment}`,
-          })
-          .where(eq(songs.id, songId));
-
-        // Invalidate song cache so UI updates immediately with fresh playsCount
-        await cacheManager.invalidate(cacheKeys.catalog.song(songId));
-        totalFlushed += increment;
+        pending.push({ songId, increment });
       }
     }
+    if (pending.length === 0) return 0;
+
+    const decrementPipeline = redis.pipeline();
+    for (const { songId, increment } of pending) {
+      decrementPipeline.hincrby(key, songId, -increment);
+    }
+    const decrementResults = await decrementPipeline.exec();
+
+    const cleanupPipeline = redis.pipeline();
+    let shouldDelete = false;
+    pending.forEach(({ songId }, idx) => {
+      const remaining = Number(decrementResults?.[idx]?.[1] ?? 0);
+      if (remaining <= 0) {
+        cleanupPipeline.hdel(key, songId);
+        shouldDelete = true;
+      }
+    });
+    if (shouldDelete) {
+      await cleanupPipeline.exec();
+    }
+
+    let totalFlushed = 0;
+    const CHUNK_SIZE = 25;
+    for (let i = 0; i < pending.length; i += CHUNK_SIZE) {
+      const chunk = pending.slice(i, i + CHUNK_SIZE);
+      await Promise.all(
+        chunk.map(({ songId, increment }) =>
+          db
+            .update(songs)
+            .set({
+              playsCount: sql`${songs.playsCount} + ${increment}`,
+            })
+            .where(eq(songs.id, songId))
+        )
+      );
+      totalFlushed += chunk.reduce((sum, item) => sum + item.increment, 0);
+    }
+
+    await cacheManager.invalidate(
+      ...pending.map(({ songId }) => cacheKeys.catalog.song(songId))
+    );
 
     return totalFlushed;
   }
@@ -820,6 +1142,7 @@ export class PlayerService {
       "-inf",
       now - this.DEVICE_REGISTRY_PRUNE_MS
     );
+    await redis.expire(onlineKey, this.SESSION_TTL_SECONDS);
 
     const devicesKey = cacheKeys.player.devices(userId);
     const raw = await redis.hget(devicesKey, input.deviceId);
@@ -852,6 +1175,7 @@ export class PlayerService {
     }
 
     await redis.hset(devicesKey, input.deviceId, JSON.stringify(entry));
+    await redis.expire(devicesKey, this.SESSION_TTL_SECONDS);
 
     if (input.unlocked !== undefined) {
       await this.setAudioUnlocked(userId, input.deviceId, input.instanceId, input.unlocked);
@@ -921,18 +1245,51 @@ export class PlayerService {
     if (oldest) await this.forgetDevice(userId, oldest.deviceId);
   }
 
-  /** Removes a device from both the registry and the liveness set. */
+  /** Removes a device from registry, liveness, unlocked flags, and active Speaker role. */
   async forgetDevice(userId: string, deviceId: string): Promise<void> {
-    await redis.hdel(cacheKeys.player.devices(userId), deviceId);
+    await this.withSessionLock(userId, async () => {
+      await redis.hdel(cacheKeys.player.devices(userId), deviceId);
 
-    const onlineKey = cacheKeys.player.online(userId);
-    const members = await redis.zrange(onlineKey, 0, -1);
-    const stale = members.filter((m) => m.split("|")[0] === deviceId);
-    if (stale.length > 0) await redis.zrem(onlineKey, ...stale);
+      const onlineKey = cacheKeys.player.online(userId);
+      const members = await redis.zrange(onlineKey, 0, -1);
+      const staleOnline = members.filter((m) => m.split("|")[0] === deviceId);
+      if (staleOnline.length > 0) await redis.zrem(onlineKey, ...staleOnline);
 
-    await publishPlayerEvent(userId, {
-      type: "DEVICES_CHANGED",
-      devices: await this.listDevices(userId),
+      const unlockedKey = cacheKeys.player.unlocked(userId);
+      const unlockedFields = await redis.hkeys(unlockedKey);
+      const staleUnlocked = unlockedFields.filter(
+        (field) => field.split("|")[0] === deviceId
+      );
+      if (staleUnlocked.length > 0) {
+        await redis.hdel(unlockedKey, ...staleUnlocked);
+      }
+
+      const session = await this.readSession(userId);
+      if (session?.speaker && session.speaker.deviceId === deviceId) {
+        const previousSpeaker = session.speaker;
+        if (!previousSpeaker.confirmed) {
+          await this.clearPendingTransfer(userId);
+        }
+        const now = Date.now();
+        session.playback.positionMs = this.getLivePositionMs(session, now);
+        session.playback.positionUpdatedAt = now;
+        session.playback.isPlaying = false;
+        session.speaker = null;
+        session.revision += 1;
+        await this.writeSession(session);
+        await this.publishSessionState(userId, session);
+        await publishPlayerEvent(userId, {
+          type: "SPEAKER_LOST",
+          deviceId: previousSpeaker.deviceId,
+          instanceId: previousSpeaker.instanceId,
+          newSpeaker: null,
+        });
+      }
+
+      await publishPlayerEvent(userId, {
+        type: "DEVICES_CHANGED",
+        devices: await this.listDevices(userId),
+      });
     });
   }
 
@@ -995,71 +1352,73 @@ export class PlayerService {
       takeover?: boolean;
     }
   ): Promise<PlayerSession> {
-    const now = Date.now();
-    const session = (await this.getSession(userId)) ?? this.emptySession(userId, now);
+    return this.withSessionLock(userId, async () => {
+      const now = Date.now();
+      const session = (await this.getSession(userId)) ?? this.emptySession(userId, now);
 
-    // A handshake in flight owns the role until it resolves: a routine heartbeat
-    // from some other device must not steal it (rule A9). The pending target
-    // reporting as the Speaker, or an authorised takeover, ends the handshake.
-    if (session.speaker && !session.speaker.confirmed) {
-      const isPendingTarget =
-        session.speaker.deviceId === input.deviceId &&
-        session.speaker.instanceId === input.instanceId;
-      if (isPendingTarget || input.takeover) {
-        await this.clearPendingTransfer(userId);
-      } else {
-        return session;
+      // A handshake in flight owns the role until it resolves: a routine heartbeat
+      // from some other device must not steal it (rule A9). The pending target
+      // reporting as the Speaker, or an authorised takeover, ends the handshake.
+      if (session.speaker && !session.speaker.confirmed) {
+        const isPendingTarget =
+          session.speaker.deviceId === input.deviceId &&
+          session.speaker.instanceId === input.instanceId;
+        if (isPendingTarget || input.takeover) {
+          await this.clearPendingTransfer(userId);
+        } else {
+          return session;
+        }
       }
-    }
 
-    const previousSpeaker = session.speaker;
-    const speakerChanged =
-      !session.speaker ||
-      session.speaker.deviceId !== input.deviceId ||
-      session.speaker.instanceId !== input.instanceId;
-    const playStateChanged = session.playback.isPlaying !== input.isPlaying;
-    const seeked =
-      Math.abs(Math.round(input.positionMs) - this.getLivePositionMs(session, now)) > 1500;
+      const previousSpeaker = session.speaker;
+      const speakerChanged =
+        !session.speaker ||
+        session.speaker.deviceId !== input.deviceId ||
+        session.speaker.instanceId !== input.instanceId;
+      const playStateChanged = session.playback.isPlaying !== input.isPlaying;
+      const seeked =
+        Math.abs(Math.round(input.positionMs) - this.getLivePositionMs(session, now)) > 1500;
 
-    session.speaker = {
-      deviceId: input.deviceId,
-      instanceId: input.instanceId,
-      deviceName: input.deviceName,
-      confirmed: true,
-      lastSeenAt: now,
-    };
-    session.playback.positionMs = Math.max(0, Math.round(input.positionMs));
-    session.playback.positionUpdatedAt = now;
-    session.playback.isPlaying = input.isPlaying;
-    if (input.durationMs > 0) session.playback.durationMs = Math.round(input.durationMs);
+      session.speaker = {
+        deviceId: input.deviceId,
+        instanceId: input.instanceId,
+        deviceName: input.deviceName,
+        confirmed: true,
+        lastSeenAt: now,
+      };
+      session.playback.positionMs = Math.max(0, Math.round(input.positionMs));
+      session.playback.positionUpdatedAt = now;
+      session.playback.isPlaying = input.isPlaying;
+      if (input.durationMs > 0) session.playback.durationMs = Math.round(input.durationMs);
 
-    // Only a *logical* change bumps the revision. Routine liveness samples and
-    // steady-playback ticks refresh the anchor without churning the revision, so
-    // `expectedRevision` checks stay meaningful (design doc principle 5).
-    const logicalChange = speakerChanged || playStateChanged || seeked;
-    if (logicalChange) session.revision += 1;
+      // Only a *logical* change bumps the revision. Routine liveness samples and
+      // steady-playback ticks refresh the anchor without churning the revision, so
+      // `expectedRevision` checks stay meaningful (design doc principle 5).
+      const logicalChange = speakerChanged || playStateChanged || seeked;
+      if (logicalChange) session.revision += 1;
 
-    await this.writeSession(session);
+      await this.writeSession(session);
 
-    // Broadcast only on a logical change — this is also what keeps the 15s
-    // heartbeat from fanning a full session out to every device.
-    if (logicalChange) {
-      await this.publishSessionState(userId, session);
+      // Broadcast only on a logical change — this is also what keeps the 15s
+      // heartbeat from fanning a full session out to every device.
+      if (logicalChange) {
+        await this.publishSessionState(userId, session);
 
-      // Targeted stand-down: the *previous* Speaker alone needs to react now,
-      // and it needs to know who took over (rules A4 / C1). SPEAKER_LOST is the
-      // step-3 replacement for waiting on a rejected needle tick.
-      if (previousSpeaker && speakerChanged) {
-        await publishPlayerEvent(userId, {
-          type: "SPEAKER_LOST",
-          deviceId: previousSpeaker.deviceId,
-          instanceId: previousSpeaker.instanceId,
-          newSpeaker: session.speaker,
-        });
+        // Targeted stand-down: the *previous* Speaker alone needs to react now,
+        // and it needs to know who took over (rules A4 / C1). SPEAKER_LOST is the
+        // step-3 replacement for waiting on a rejected needle tick.
+        if (previousSpeaker && speakerChanged) {
+          await publishPlayerEvent(userId, {
+            type: "SPEAKER_LOST",
+            deviceId: previousSpeaker.deviceId,
+            instanceId: previousSpeaker.instanceId,
+            newSpeaker: session.speaker,
+          });
+        }
       }
-    }
 
-    return session;
+      return session;
+    });
   }
 
   /** The 10s needle tick from the Speaker. Only the Speaker may write it. */
@@ -1067,37 +1426,39 @@ export class PlayerService {
     userId: string,
     input: { deviceId: string; instanceId: string; positionMs: number; isPlaying: boolean }
   ): Promise<{ updated: boolean; session: PlayerSession | null }> {
-    const session = await this.getSession(userId);
-    if (!session) return { updated: false, session: null };
-    if (!this.isSpeaker(session, input.deviceId, input.instanceId)) {
-      return { updated: false, session };
-    }
+    return this.withSessionLock(userId, async () => {
+      const session = await this.getSession(userId);
+      if (!session) return { updated: false, session: null };
+      if (!this.isSpeaker(session, input.deviceId, input.instanceId)) {
+        return { updated: false, session };
+      }
 
-    const now = Date.now();
-    const playStateChanged = session.playback.isPlaying !== input.isPlaying;
-    const seeked =
-      Math.abs(Math.round(input.positionMs) - this.getLivePositionMs(session, now)) > 1500;
+      const now = Date.now();
+      const playStateChanged = session.playback.isPlaying !== input.isPlaying;
+      const seeked =
+        Math.abs(Math.round(input.positionMs) - this.getLivePositionMs(session, now)) > 1500;
 
-    session.playback.positionMs = Math.max(0, Math.round(input.positionMs));
-    session.playback.positionUpdatedAt = now;
-    session.playback.isPlaying = input.isPlaying;
-    if (session.speaker) session.speaker.lastSeenAt = now;
-    if (seeked || playStateChanged) session.revision += 1;
+      session.playback.positionMs = Math.max(0, Math.round(input.positionMs));
+      session.playback.positionUpdatedAt = now;
+      session.playback.isPlaying = input.isPlaying;
+      if (session.speaker) session.speaker.lastSeenAt = now;
+      if (seeked || playStateChanged) session.revision += 1;
 
-    await this.writeSession(session);
+      await this.writeSession(session);
 
-    // The needle tick is the one high-frequency event, so it gets a tiny
-    // payload: Remotes re-anchor their own interpolation from these numbers
-    // instead of fetching the whole session (design doc B2).
-    await publishPlayerEvent(userId, {
-      type: "POSITION",
-      positionMs: session.playback.positionMs,
-      positionUpdatedAt: session.playback.positionUpdatedAt,
-      isPlaying: session.playback.isPlaying,
-      revision: session.revision,
+      // The needle tick is the one high-frequency event, so it gets a tiny
+      // payload: Remotes re-anchor their own interpolation from these numbers
+      // instead of fetching the whole session (design doc B2).
+      await publishPlayerEvent(userId, {
+        type: "POSITION",
+        positionMs: session.playback.positionMs,
+        positionUpdatedAt: session.playback.positionUpdatedAt,
+        isPlaying: session.playback.isPlaying,
+        revision: session.revision,
+      });
+
+      return { updated: true, session };
     });
-
-    return { updated: true, session };
   }
 
   /**
@@ -1108,30 +1469,32 @@ export class PlayerService {
     userId: string,
     input: { deviceId: string; instanceId: string }
   ): Promise<{ released: boolean; session: PlayerSession | null }> {
-    const session = await this.getSession(userId);
-    if (!session) return { released: false, session: null };
-    if (!this.isSpeaker(session, input.deviceId, input.instanceId)) {
-      return { released: false, session };
-    }
+    return this.withSessionLock(userId, async () => {
+      const session = await this.getSession(userId);
+      if (!session) return { released: false, session: null };
+      if (!this.isSpeaker(session, input.deviceId, input.instanceId)) {
+        return { released: false, session };
+      }
 
-    const now = Date.now();
-    session.playback.positionMs = this.getLivePositionMs(session, now);
-    session.playback.positionUpdatedAt = now;
-    session.playback.isPlaying = false;
-    session.speaker = null;
-    session.revision += 1;
+      const now = Date.now();
+      session.playback.positionMs = this.getLivePositionMs(session, now);
+      session.playback.positionUpdatedAt = now;
+      session.playback.isPlaying = false;
+      session.speaker = null;
+      session.revision += 1;
 
-    await this.writeSession(session);
+      await this.writeSession(session);
 
-    await this.publishSessionState(userId, session);
-    await publishPlayerEvent(userId, {
-      type: "SPEAKER_LOST",
-      deviceId: input.deviceId,
-      instanceId: input.instanceId,
-      newSpeaker: null,
+      await this.publishSessionState(userId, session);
+      await publishPlayerEvent(userId, {
+        type: "SPEAKER_LOST",
+        deviceId: input.deviceId,
+        instanceId: input.instanceId,
+        newSpeaker: null,
+      });
+
+      return { released: true, session };
     });
-
-    return { released: true, session };
   }
 
   /**
@@ -1150,78 +1513,118 @@ export class PlayerService {
     userId: string,
     input: SessionCommandInput
   ): Promise<PlayerCommandResult> {
-    const session = await this.getSession(userId);
-    if (!session) return { ok: false, reason: "NO_SESSION" };
+    let normalizedInput = input;
 
-    // A Live Jam is deliberately *not* modelled here. The jam has its own
-    // service, its own channel and its own host, and the device that is in one
-    // suspends Connect itself (see `isInJam` in the client's connect store).
-    // Connect has no way to observe a jam, so a guard here could only ever
-    // pretend to be one.
-    const speaker = session.speaker;
-    if (!speaker) return { ok: false, reason: "NO_SPEAKER" };
+    if (input.type === "PLAY_TRACK" && input.payload?.track) {
+      const requestedTrack = input.payload.track;
+      const requestedContextQueue = input.payload.contextQueue ?? [];
+      const trackMap = await this.fetchPlayableTracksByIds(userId, [
+        requestedTrack.id,
+        ...requestedContextQueue.map((t) => t.id),
+      ]);
+      const canonical = trackMap.get(requestedTrack.id);
+      if (!canonical) {
+        return { ok: false, reason: "TRACK_UNAVAILABLE" };
+      }
 
-    // Mid-handshake the Speaker role is only *promised*, not owned: relaying a
-    // command now could start audio on a device that has not confirmed yet
-    // (rule A9). The session is in a defined state again within ~30s at most.
-    if (!speaker.confirmed) return { ok: false, reason: "NO_SPEAKER" };
+      const hydratedTrack = this.mergeAuthoritativeTrack(requestedTrack, canonical);
+      const hydratedContextQueue: PlayerTrack[] = [];
+      let adjustedContextIndex = 0;
+      const rawContextIndex = input.payload.contextIndex ?? 0;
+      requestedContextQueue.forEach((t, idx) => {
+        const ctxCanonical = trackMap.get(t.id);
+        if (!ctxCanonical) return;
+        if (idx < rawContextIndex) adjustedContextIndex += 1;
+        hydratedContextQueue.push(this.mergeAuthoritativeTrack(t, ctxCanonical));
+      });
 
-    // Rule B1: the Speaker acts locally, it does not command itself.
-    if (this.isSpeaker(session, input.deviceId, input.instanceId)) {
-      return { ok: false, reason: "IS_SPEAKER", speaker };
+      normalizedInput = {
+        ...input,
+        payload: {
+          ...input.payload,
+          track: hydratedTrack,
+          contextQueue:
+            input.payload.contextQueue !== undefined
+              ? hydratedContextQueue
+              : undefined,
+          contextIndex:
+            hydratedContextQueue.length > 0
+              ? Math.min(adjustedContextIndex, hydratedContextQueue.length - 1)
+              : input.payload.contextIndex,
+        },
+      };
     }
 
-    // Idempotency (rule A8): the first arrival wins, a retry is a no-op. The
-    // key is deliberately short-lived — it only has to cover network retries.
-    const dedupeKey = cacheKeys.player.command(userId, input.commandId);
-    const firstArrival = await redis.set(
-      dedupeKey,
-      "1",
-      "EX",
-      COMMAND_DEDUPE_TTL_SECONDS,
-      "NX"
-    );
-    if (firstArrival === null) {
-      return { ok: true, duplicate: true, speaker };
-    }
+    return this.withSessionLock(userId, async () => {
+      const session = await this.getSession(userId);
+      if (!session) return { ok: false, reason: "NO_SESSION" };
 
-    // Fail fast when the Speaker isn't reachable (rule B3 / failure table).
-    // Releasing the dedupe key keeps a genuinely failed command retryable.
-    if (!(await this.isDeviceOnline(userId, speaker.deviceId, speaker.instanceId))) {
-      await redis.del(dedupeKey);
-      return { ok: false, reason: "SPEAKER_OFFLINE", speaker };
-    }
+      // A Live Jam is deliberately *not* modelled here. The jam has its own
+      // service, its own channel and its own host, and the device that is in one
+      // suspends Connect itself (see `isInJam` in the client's connect store).
+      // Connect has no way to observe a jam, so a guard here could only ever
+      // pretend to be one.
+      const speaker = session.speaker;
+      if (!speaker) return { ok: false, reason: "NO_SPEAKER" };
 
-    const now = Date.now();
-    const applied = this.applyServerSideCommand(session, input, now);
-    if (applied) {
-      await this.writeSession(session);
-      // Remotes converge straight from the broadcast; the Speaker gets the
-      // COMMAND below so its audio follows, rather than racing the broadcast.
-      await this.publishSessionState(userId, session);
-    }
+      // Mid-handshake the Speaker role is only *promised*, not owned: relaying a
+      // command now could start audio on a device that has not confirmed yet
+      // (rule A9). The session is in a defined state again within ~30s at most.
+      if (!speaker.confirmed) return { ok: false, reason: "NO_SPEAKER" };
 
-    await publishPlayerEvent(userId, {
-      type: "COMMAND",
-      deviceId: speaker.deviceId,
-      instanceId: speaker.instanceId,
-      commandId: input.commandId,
-      command: input.type,
-      payload: input.payload ?? null,
+      // Rule B1: the Speaker acts locally, it does not command itself.
+      if (this.isSpeaker(session, normalizedInput.deviceId, normalizedInput.instanceId)) {
+        return { ok: false, reason: "IS_SPEAKER", speaker };
+      }
+
+      // Idempotency (rule A8): the first arrival wins, a retry is a no-op. The
+      // key is deliberately short-lived — it only has to cover network retries.
+      const dedupeKey = cacheKeys.player.command(userId, normalizedInput.commandId);
+      const firstArrival = await redis.set(
+        dedupeKey,
+        "1",
+        "EX",
+        COMMAND_DEDUPE_TTL_SECONDS,
+        "NX"
+      );
+      if (firstArrival === null) {
+        return { ok: true, duplicate: true, speaker };
+      }
+
+      // Fail fast when the Speaker isn't reachable (rule B3 / failure table).
+      // Releasing the dedupe key keeps a genuinely failed command retryable.
+      if (!(await this.isDeviceOnline(userId, speaker.deviceId, speaker.instanceId))) {
+        await redis.del(dedupeKey);
+        return { ok: false, reason: "SPEAKER_OFFLINE", speaker };
+      }
+
+      const now = Date.now();
+      const applied = this.applyServerSideCommand(session, normalizedInput, now);
+      if (applied) {
+        await this.writeSession(session);
+        // Remotes converge straight from the broadcast; the Speaker gets the
+        // COMMAND below so its audio follows, rather than racing the broadcast.
+        await this.publishSessionState(userId, session);
+      }
+
+      await publishPlayerEvent(userId, {
+        type: "COMMAND",
+        deviceId: speaker.deviceId,
+        instanceId: speaker.instanceId,
+        commandId: normalizedInput.commandId,
+        command: normalizedInput.type,
+        payload: normalizedInput.payload ?? null,
+      });
+
+      return { ok: true, speaker: session.speaker };
     });
-
-    return { ok: true, speaker: session.speaker };
   }
 
   /**
-   * Moves the needle (and, for `PLAY_TRACK`, the content) for the command types
-   * the server owns, so every Remote sees the new state at the same time instead
-   * of waiting for the Speaker to finish playing catch-up. Returns true when the
-   * session actually changed.
-   *
-   * These are the transport actions that are *pure state* from the session's
-   * point of view; the rest (next, shuffle, queue edits) need the Speaker's
-   * queue, so they are relayed untouched.
+   * Moves the needle (and, for `PLAY_TRACK`, `SET_SHUFFLE`, `SET_REPEAT`, the
+   * content/context) for the command types the server owns, so every Remote
+   * sees the new state at the same time instead of waiting for the Speaker to
+   * finish playing catch-up. Returns true when the session actually changed.
    */
   private applyServerSideCommand(
     session: PlayerSession,
@@ -1237,6 +1640,22 @@ export class PlayerService {
       playback.positionMs =
         playback.durationMs > 0 ? Math.min(target, playback.durationMs) : target;
       playback.positionUpdatedAt = now;
+      session.revision += 1;
+      return true;
+    }
+
+    if (input.type === "SET_SHUFFLE") {
+      if (typeof input.payload?.shuffle !== "boolean") return false;
+      if (session.context.shuffle === input.payload.shuffle) return false;
+      session.context.shuffle = input.payload.shuffle;
+      session.revision += 1;
+      return true;
+    }
+
+    if (input.type === "SET_REPEAT") {
+      const repeat = input.payload?.repeat;
+      if (!repeat || session.context.repeat === repeat) return false;
+      session.context.repeat = repeat;
       session.revision += 1;
       return true;
     }
@@ -1269,12 +1688,17 @@ export class PlayerService {
     // PLAY, PAUSE and STOP are all "the needle is now (not) moving". Pausing
     // and stopping freeze it, so convert the live position to a stored one.
     if (input.type === "PLAY") {
+      let changed = false;
       if (input.payload?.positionMs !== undefined) {
         playback.positionMs = Math.max(0, Math.round(input.payload.positionMs));
         playback.positionUpdatedAt = now;
+        changed = true;
       }
-      if (playback.isPlaying) return false;
-      playback.isPlaying = true;
+      if (!playback.isPlaying) {
+        playback.isPlaying = true;
+        changed = true;
+      }
+      if (!changed) return false;
       session.revision += 1;
       return true;
     }
@@ -1311,11 +1735,11 @@ export class PlayerService {
     deviceId: string,
     instanceId: string
   ): Promise<void> {
-    await redis.zadd(
-      cacheKeys.player.online(userId),
-      Date.now(),
-      `${deviceId}|${instanceId}`
-    );
+    const onlineKey = cacheKeys.player.online(userId);
+    const pipeline = redis.pipeline();
+    pipeline.zadd(onlineKey, Date.now(), `${deviceId}|${instanceId}`);
+    pipeline.expire(onlineKey, this.SESSION_TTL_SECONDS);
+    await pipeline.exec();
   }
 
   /**
@@ -1331,41 +1755,43 @@ export class PlayerService {
     deviceId: string,
     instanceId: string
   ): Promise<boolean> {
-    const session = await this.getSession(userId);
-    if (!session || !this.isSpeaker(session, deviceId, instanceId)) return false;
+    return this.withSessionLock(userId, async () => {
+      const session = await this.getSession(userId);
+      if (!session || !this.isSpeaker(session, deviceId, instanceId)) return false;
 
-    // If it was the *target* of a handshake that never answered, the push simply
-    // failed. Hand the needle back to the device that was muted for it (rule A9)
-    // rather than parking playback for a tap that will never come.
-    if (session.speaker && !session.speaker.confirmed) {
-      const transfer = await this.readPendingTransfer(userId);
-      if (
-        transfer &&
-        transfer.to.deviceId === deviceId &&
-        transfer.to.instanceId === instanceId
-      ) {
-        await this.revertTransfer(userId, transfer, "OFFLINE");
-        return true;
+      // If it was the *target* of a handshake that never answered, the push simply
+      // failed. Hand the needle back to the device that was muted for it (rule A9)
+      // rather than parking playback for a tap that will never come.
+      if (session.speaker && !session.speaker.confirmed) {
+        const transfer = await this.readPendingTransfer(userId);
+        if (
+          transfer &&
+          transfer.to.deviceId === deviceId &&
+          transfer.to.instanceId === instanceId
+        ) {
+          await this.revertTransferLocked(userId, transfer, "OFFLINE");
+          return true;
+        }
       }
-    }
 
-    const now = Date.now();
-    session.playback.positionMs = this.getLivePositionMs(session, now);
-    session.playback.positionUpdatedAt = now;
-    session.playback.isPlaying = false;
-    session.speaker = null;
-    session.revision += 1;
-    await this.writeSession(session);
+      const now = Date.now();
+      session.playback.positionMs = this.getLivePositionMs(session, now);
+      session.playback.positionUpdatedAt = now;
+      session.playback.isPlaying = false;
+      session.speaker = null;
+      session.revision += 1;
+      await this.writeSession(session);
 
-    await this.publishSessionState(userId, session);
-    await publishPlayerEvent(userId, {
-      type: "SPEAKER_LOST",
-      deviceId,
-      instanceId,
-      newSpeaker: null,
+      await this.publishSessionState(userId, session);
+      await publishPlayerEvent(userId, {
+        type: "SPEAKER_LOST",
+        deviceId,
+        instanceId,
+        newSpeaker: null,
+      });
+
+      return true;
     });
-
-    return true;
   }
 
   /* ────────────────────────────────────────────────────────────────────────
@@ -1468,162 +1894,167 @@ export class PlayerService {
     userId: string,
     input: SessionTransferInput
   ): Promise<PlayerTransferResult> {
-    const session = await this.getSession(userId);
-    if (!session) return { ok: false, reason: "NO_SESSION" };
+    return this.withSessionLock(userId, async () => {
+      let session = await this.getSession(userId);
+      if (!session) return { ok: false, reason: "NO_SESSION" };
 
-    // Nothing to move yet.
-    if (!session.playback.track) return { ok: false, reason: "NO_TRACK" };
+      // Nothing to move yet.
+      if (!session.playback.track) return { ok: false, reason: "NO_TRACK" };
 
-    // Rule A8: the same ticket can only ever move the playback once, so a double
-    // tap or a retried request is a no-op rather than a second handshake.
-    const existing = await this.readPendingTransfer(userId);
-    if (existing && existing.transferId === input.transferId) {
-      return {
-        ok: true,
-        duplicate: true,
-        transferId: existing.transferId,
-        expiresAt: existing.expiresAt,
-        needsGesture: existing.needsGesture,
-        target: existing.to,
-        speaker: session.speaker,
-      };
-    }
-
-    if (
-      input.expectedRevision !== undefined &&
-      input.expectedRevision !== session.revision
-    ) {
-      return { ok: false, reason: "STALE_STATE", speaker: session.speaker };
-    }
-
-    const targetInstanceId = await this.resolveTargetInstance(
-      userId,
-      input.targetDeviceId
-    );
-    if (!targetInstanceId) {
-      // Registered but not seen recently: refuse with copy, never silently
-      // queue it (rule A6).
-      return { ok: false, reason: "TARGET_OFFLINE" };
-    }
-
-    if (!(await this.isDeviceOnline(userId, input.targetDeviceId, targetInstanceId))) {
-      return { ok: false, reason: "TARGET_OFFLINE" };
-    }
-
-    const rawDevice = await redis.hget(
-      cacheKeys.player.devices(userId),
-      input.targetDeviceId
-    );
-    let targetDevice: PlayerDevice | null = null;
-    if (rawDevice) {
-      try {
-        targetDevice = JSON.parse(rawDevice) as PlayerDevice;
-      } catch {
-        targetDevice = null;
+      // Rule A8: the same ticket can only ever move the playback once, so a double
+      // tap or a retried request is a no-op rather than a second handshake.
+      const existing = await this.readPendingTransfer(userId);
+      if (existing && existing.transferId === input.transferId) {
+        return {
+          ok: true,
+          duplicate: true,
+          transferId: existing.transferId,
+          expiresAt: existing.expiresAt,
+          needsGesture: existing.needsGesture,
+          target: existing.to,
+          speaker: session.speaker,
+        };
       }
-    }
-    if (!targetDevice) return { ok: false, reason: "NO_DEVICE" };
 
-    const target = {
-      deviceId: input.targetDeviceId,
-      instanceId: targetInstanceId,
-      deviceName: targetDevice.deviceName,
-    };
+      if (
+        input.expectedRevision !== undefined &&
+        input.expectedRevision !== session.revision
+      ) {
+        return { ok: false, reason: "STALE_STATE", speaker: session.speaker };
+      }
 
-    // Pushing to the device that already owns the room changes nothing.
-    if (
-      this.isSpeaker(session, target.deviceId, target.instanceId) &&
-      session.speaker?.confirmed
-    ) {
+      const targetInstanceId = await this.resolveTargetInstance(
+        userId,
+        input.targetDeviceId
+      );
+      if (!targetInstanceId) {
+        // Registered but not seen recently: refuse with copy, never silently
+        // queue it (rule A6).
+        return { ok: false, reason: "TARGET_OFFLINE" };
+      }
+
+      if (!(await this.isDeviceOnline(userId, input.targetDeviceId, targetInstanceId))) {
+        return { ok: false, reason: "TARGET_OFFLINE" };
+      }
+
+      const rawDevice = await redis.hget(
+        cacheKeys.player.devices(userId),
+        input.targetDeviceId
+      );
+      let targetDevice: PlayerDevice | null = null;
+      if (rawDevice) {
+        try {
+          targetDevice = JSON.parse(rawDevice) as PlayerDevice;
+        } catch {
+          targetDevice = null;
+        }
+      }
+      if (!targetDevice) return { ok: false, reason: "NO_DEVICE" };
+
+      const target = {
+        deviceId: input.targetDeviceId,
+        instanceId: targetInstanceId,
+        deviceName: targetDevice.deviceName,
+      };
+
+      // Pushing to the device that already owns the room changes nothing.
+      if (
+        this.isSpeaker(session, target.deviceId, target.instanceId) &&
+        session.speaker?.confirmed
+      ) {
+        return {
+          ok: true,
+          duplicate: true,
+          target,
+          speaker: session.speaker,
+        };
+      }
+
+      // A new push supersedes an unanswered one instead of stranding it. The old
+      // Speaker is *not* resumed here: the new handshake is about to mute it again.
+      if (existing) {
+        const reverted = await this.revertTransferLocked(userId, existing, "SUPERSEDED", {
+          resume: false,
+        });
+        session = reverted ?? (await this.readSession(userId)) ?? session;
+      }
+
+      const now = Date.now();
+      const needsGesture = !(await this.hasAudioUnlocked(
+        userId,
+        target.deviceId,
+        target.instanceId
+      ));
+      const frozenPositionMs = this.getLivePositionMs(session, now);
+      const wasPlaying = session.playback.isPlaying;
+      const from = session.speaker;
+
+      const transfer: PendingTransfer = {
+        transferId: input.transferId,
+        requestedBy: { deviceId: input.deviceId, instanceId: input.instanceId },
+        from,
+        to: target,
+        frozenPositionMs,
+        wasPlaying,
+        needsGesture,
+        createdAt: now,
+        expiresAt: now + transferTtlMs,
+      };
+
+      // The old Speaker goes quiet immediately and the needle freezes exactly
+      // where it was, so the target can resume without a gap (rules A3 / A9).
+      session.playback.positionMs = frozenPositionMs;
+      session.playback.positionUpdatedAt = now;
+      session.playback.isPlaying = false;
+      session.speaker = {
+        deviceId: target.deviceId,
+        instanceId: target.instanceId,
+        deviceName: target.deviceName,
+        confirmed: false,
+        lastSeenAt: now,
+      };
+      session.revision += 1;
+      await this.writeSession(session);
+      await this.storePendingTransfer(userId, transfer);
+
+      await this.publishSessionState(userId, session);
+
+      // Targeted stand-down: the old Speaker alone has to stop now (rule A4).
+      if (
+        from &&
+        (from.deviceId !== target.deviceId || from.instanceId !== target.instanceId)
+      ) {
+        await publishPlayerEvent(userId, {
+          type: "SPEAKER_LOST",
+          deviceId: from.deviceId,
+          instanceId: from.instanceId,
+          newSpeaker: session.speaker,
+        });
+      }
+
+      await publishPlayerEvent(userId, {
+        type: "TRANSFER_OFFER",
+        deviceId: target.deviceId,
+        instanceId: target.instanceId,
+        transferId: transfer.transferId,
+        track: session.playback.track,
+        positionMs: frozenPositionMs,
+        positionUpdatedAt: now,
+        isPlaying: wasPlaying,
+        expiresAt: transfer.expiresAt,
+        needsGesture,
+        fromDeviceName: from?.deviceName ?? null,
+      });
+
       return {
         ok: true,
-        duplicate: true,
+        transferId: transfer.transferId,
+        expiresAt: transfer.expiresAt,
+        needsGesture,
         target,
         speaker: session.speaker,
       };
-    }
-
-    // A new push supersedes an unanswered one instead of stranding it. The old
-    // Speaker is *not* resumed here: the new handshake is about to mute it again.
-    if (existing) {
-      await this.revertTransfer(userId, existing, "SUPERSEDED", { resume: false });
-    }
-
-    const now = Date.now();
-    const needsGesture = !(await this.hasAudioUnlocked(
-      userId,
-      target.deviceId,
-      target.instanceId
-    ));
-    const frozenPositionMs = this.getLivePositionMs(session, now);
-    const wasPlaying = session.playback.isPlaying;
-    const from = session.speaker;
-
-    const transfer: PendingTransfer = {
-      transferId: input.transferId,
-      requestedBy: { deviceId: input.deviceId, instanceId: input.instanceId },
-      from,
-      to: target,
-      frozenPositionMs,
-      wasPlaying,
-      needsGesture,
-      createdAt: now,
-      expiresAt: now + transferTtlMs,
-    };
-
-    // The old Speaker goes quiet immediately and the needle freezes exactly
-    // where it was, so the target can resume without a gap (rules A3 / A9).
-    session.playback.positionMs = frozenPositionMs;
-    session.playback.positionUpdatedAt = now;
-    session.playback.isPlaying = false;
-    session.speaker = {
-      deviceId: target.deviceId,
-      instanceId: target.instanceId,
-      deviceName: target.deviceName,
-      confirmed: false,
-      lastSeenAt: now,
-    };
-    session.revision += 1;
-    await this.writeSession(session);
-    await this.storePendingTransfer(userId, transfer);
-
-    await this.publishSessionState(userId, session);
-
-    // Targeted stand-down: the old Speaker alone has to stop now (rule A4).
-    if (
-      from &&
-      (from.deviceId !== target.deviceId || from.instanceId !== target.instanceId)
-    ) {
-      await publishPlayerEvent(userId, {
-        type: "SPEAKER_LOST",
-        deviceId: from.deviceId,
-        instanceId: from.instanceId,
-        newSpeaker: session.speaker,
-      });
-    }
-
-    await publishPlayerEvent(userId, {
-      type: "TRANSFER_OFFER",
-      deviceId: target.deviceId,
-      instanceId: target.instanceId,
-      transferId: transfer.transferId,
-      track: session.playback.track,
-      positionMs: frozenPositionMs,
-      positionUpdatedAt: now,
-      isPlaying: wasPlaying,
-      expiresAt: transfer.expiresAt,
-      needsGesture,
-      fromDeviceName: from?.deviceName ?? null,
     });
-
-    return {
-      ok: true,
-      transferId: transfer.transferId,
-      expiresAt: transfer.expiresAt,
-      needsGesture,
-      target,
-      speaker: session.speaker,
-    };
   }
 
   /**
@@ -1636,72 +2067,74 @@ export class PlayerService {
     userId: string,
     input: TransferConfirmInput
   ): Promise<PlayerTransferResult> {
-    const session = await this.getSession(userId);
-    if (!session) return { ok: false, reason: "NO_SESSION" };
+    return this.withSessionLock(userId, async () => {
+      const session = await this.getSession(userId);
+      if (!session) return { ok: false, reason: "NO_SESSION" };
 
-    const transfer = await this.readPendingTransfer(userId);
-    if (
-      !transfer ||
-      transfer.transferId !== input.transferId ||
-      transfer.expiresAt <= Date.now()
-    ) {
-      // The ticket is gone or a different one is in flight: the client must
-      // refetch rather than trust its own optimistic start.
-      return { ok: false, reason: "STALE_TRANSFER", speaker: session.speaker };
-    }
+      const transfer = await this.readPendingTransfer(userId);
+      if (
+        !transfer ||
+        transfer.transferId !== input.transferId ||
+        transfer.expiresAt <= Date.now()
+      ) {
+        // The ticket is gone or a different one is in flight: the client must
+        // refetch rather than trust its own optimistic start.
+        return { ok: false, reason: "STALE_TRANSFER", speaker: session.speaker };
+      }
 
-    if (
-      transfer.to.deviceId !== input.deviceId ||
-      transfer.to.instanceId !== input.instanceId
-    ) {
-      return { ok: false, reason: "NOT_TARGET", speaker: session.speaker };
-    }
+      if (
+        transfer.to.deviceId !== input.deviceId ||
+        transfer.to.instanceId !== input.instanceId
+      ) {
+        return { ok: false, reason: "NOT_TARGET", speaker: session.speaker };
+      }
 
-    await this.clearPendingTransfer(userId);
+      await this.clearPendingTransfer(userId);
 
-    if (!input.ok) {
-      await this.revertTransfer(userId, transfer, "DECLINED");
-      const reverted = (await this.readSession(userId)) ?? session;
-      return { ok: true, transferId: transfer.transferId, speaker: reverted.speaker };
-    }
+      if (!input.ok) {
+        const reverted =
+          (await this.revertTransferLocked(userId, transfer, "DECLINED")) ?? session;
+        return { ok: true, transferId: transfer.transferId, speaker: reverted.speaker };
+      }
 
-    const now = Date.now();
-    const requested = Math.max(0, Math.round(input.positionMs ?? transfer.frozenPositionMs));
-    const position =
-      session.playback.durationMs > 0
-        ? Math.min(requested, session.playback.durationMs)
-        : requested;
+      const now = Date.now();
+      const requested = Math.max(0, Math.round(input.positionMs ?? transfer.frozenPositionMs));
+      const position =
+        session.playback.durationMs > 0
+          ? Math.min(requested, session.playback.durationMs)
+          : requested;
 
-    session.speaker = {
-      deviceId: transfer.to.deviceId,
-      instanceId: transfer.to.instanceId,
-      deviceName: transfer.to.deviceName,
-      confirmed: true,
-      lastSeenAt: now,
-    };
-    session.playback.positionMs = position;
-    session.playback.positionUpdatedAt = now;
-    session.playback.isPlaying = input.isPlaying ?? transfer.wasPlaying;
-    session.revision += 1;
-    await this.writeSession(session);
-    await this.publishSessionState(userId, session);
+      session.speaker = {
+        deviceId: transfer.to.deviceId,
+        instanceId: transfer.to.instanceId,
+        deviceName: transfer.to.deviceName,
+        confirmed: true,
+        lastSeenAt: now,
+      };
+      session.playback.positionMs = position;
+      session.playback.positionUpdatedAt = now;
+      session.playback.isPlaying = input.isPlaying ?? transfer.wasPlaying;
+      session.revision += 1;
+      await this.writeSession(session);
+      await this.publishSessionState(userId, session);
 
-    await publishPlayerEvent(userId, {
-      type: "TRANSFER_RESULT",
-      deviceId: transfer.requestedBy.deviceId,
-      instanceId: transfer.requestedBy.instanceId,
-      transferId: transfer.transferId,
-      ok: true,
-      speaker: session.speaker,
-      target: transfer.to,
+      await publishPlayerEvent(userId, {
+        type: "TRANSFER_RESULT",
+        deviceId: transfer.requestedBy.deviceId,
+        instanceId: transfer.requestedBy.instanceId,
+        transferId: transfer.transferId,
+        ok: true,
+        speaker: session.speaker,
+        target: transfer.to,
+      });
+
+      return {
+        ok: true,
+        transferId: transfer.transferId,
+        target: transfer.to,
+        speaker: session.speaker,
+      };
     });
-
-    return {
-      ok: true,
-      transferId: transfer.transferId,
-      target: transfer.to,
-      speaker: session.speaker,
-    };
   }
 
   /**
@@ -1714,9 +2147,20 @@ export class PlayerService {
     transfer: PendingTransfer,
     reason: TransferRevertReason,
     options: { resume?: boolean } = {}
-  ): Promise<void> {
+  ): Promise<PlayerSession | null> {
+    return this.withSessionLock(userId, () =>
+      this.revertTransferLocked(userId, transfer, reason, options)
+    );
+  }
+
+  private async revertTransferLocked(
+    userId: string,
+    transfer: PendingTransfer,
+    reason: TransferRevertReason,
+    options: { resume?: boolean } = {}
+  ): Promise<PlayerSession | null> {
     const session = await this.readSession(userId);
-    if (!session) return;
+    if (!session) return null;
 
     // Only ever revert the handshake that is still in flight. If another device
     // took over in the meantime, this ticket is simply stale.
@@ -1724,7 +2168,7 @@ export class PlayerService {
       !this.isSpeaker(session, transfer.to.deviceId, transfer.to.instanceId) ||
       session.speaker?.confirmed
     ) {
-      return;
+      return session;
     }
 
     await this.clearPendingTransfer(userId);
@@ -1776,6 +2220,8 @@ export class PlayerService {
       speaker: session.speaker,
       target: transfer.to,
     });
+
+    return session;
   }
 
   /**
@@ -1793,18 +2239,32 @@ export class PlayerService {
     const transfer = await this.readPendingTransfer(userId);
     if (transfer && transfer.expiresAt > Date.now()) return session; // still in flight
 
-    if (transfer) await this.revertTransfer(userId, transfer, "TIMEOUT");
+    return this.withSessionLock(userId, async () => {
+      const latestSession = (await this.readSession(userId)) ?? session;
+      if (!latestSession.speaker || latestSession.speaker.confirmed) {
+        return latestSession;
+      }
 
-    const current = (await this.readSession(userId)) ?? session;
-    if (current.speaker && !current.speaker.confirmed) {
-      current.speaker = null;
-      current.playback.isPlaying = false;
-      current.playback.positionUpdatedAt = Date.now();
-      current.revision += 1;
-      await this.writeSession(current);
-      await this.publishSessionState(userId, current);
-    }
-    return current;
+      const latestTransfer = await this.readPendingTransfer(userId);
+      if (latestTransfer && latestTransfer.expiresAt > Date.now()) {
+        return latestSession;
+      }
+
+      if (latestTransfer) {
+        await this.revertTransferLocked(userId, latestTransfer, "TIMEOUT");
+      }
+
+      const current = (await this.readSession(userId)) ?? latestSession;
+      if (current.speaker && !current.speaker.confirmed) {
+        current.speaker = null;
+        current.playback.isPlaying = false;
+        current.playback.positionUpdatedAt = Date.now();
+        current.revision += 1;
+        await this.writeSession(current);
+        await this.publishSessionState(userId, current);
+      }
+      return current;
+    });
   }
 
   /** Everything the client needs to render the player and the Devices panel. */

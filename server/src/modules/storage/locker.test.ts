@@ -1335,6 +1335,66 @@ async function runTests() {
     }
     console.log("   ✅ Concurrent bulk imports strictly serialized by pg_advisory_xact_lock (201 + 403)");
 
+    // 13g. POST /presigned-url SONG_AUDIO_RAW enforces personal quota for ARTIST too & blocks LISTENER scope=GLOBAL
+    const listenerGlobalPresign = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/presigned-url",
+      headers: { authorization: `Bearer ${userAToken}` },
+      payload: {
+        category: "SONG_AUDIO_RAW",
+        scope: "GLOBAL",
+        resourceId: `global-spoof-${Date.now()}`,
+        mimeType: "audio/mpeg",
+        fileExtension: "mp3",
+        fileSizeBytes: 1024 * 1024,
+      },
+    });
+    if (listenerGlobalPresign.statusCode !== 403) {
+      throw new Error(`Expected 403 when LISTENER requests scope=GLOBAL presigned URL, got ${listenerGlobalPresign.statusCode}`);
+    }
+
+    await db.update(users).set({ role: "ARTIST" }).where(eq(users.id, userAId));
+    const artistTokensRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      payload: { email: emailA, password },
+    });
+    const artistAToken = JSON.parse(artistTokensRes.body).accessToken;
+
+    const artistPersonalPresign = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/presigned-url",
+      headers: { authorization: `Bearer ${artistAToken}` },
+      payload: {
+        category: "SONG_AUDIO_RAW",
+        resourceId: `artist-personal-${Date.now()}`,
+        mimeType: "audio/mpeg",
+        fileExtension: "mp3",
+        fileSizeBytes: 1024 * 1024,
+      },
+    });
+    if (artistPersonalPresign.statusCode !== 403) {
+      throw new Error(`Expected 403 when exhausted ARTIST omits scope / uses PERSONAL presigned URL, got ${artistPersonalPresign.statusCode}`);
+    }
+
+    const artistGlobalPresign = await app.inject({
+      method: "POST",
+      url: "/api/v1/storage/presigned-url",
+      headers: { authorization: `Bearer ${artistAToken}` },
+      payload: {
+        category: "SONG_AUDIO_RAW",
+        scope: "GLOBAL",
+        resourceId: `artist-global-${Date.now()}`,
+        mimeType: "audio/flac",
+        fileExtension: "flac",
+        fileSizeBytes: 1024 * 1024,
+      },
+    });
+    if (artistGlobalPresign.statusCode !== 200) {
+      throw new Error(`Expected 200 when ARTIST requests scope=GLOBAL presigned URL, got ${artistGlobalPresign.statusCode}: ${artistGlobalPresign.body}`);
+    }
+    console.log("   ✅ POST /presigned-url enforces PERSONAL quota for ARTIST and isolates scope=GLOBAL");
+
     console.log("\n🎉 ALL PERSONAL COLLECTION INTEGRATION TESTS PASSED! 🚀");
   } finally {
     console.log("🧹 Cleaning up locker test records...");
@@ -1344,6 +1404,7 @@ async function runTests() {
     if (userAId) {
       await db.delete(listeningHistory).where(eq(listeningHistory.userId, userAId));
       await db.delete(users).where(eq(users.id, userAId));
+      await redis.del(cacheKeys.storage.globalAudioPresignRate(userAId));
     }
     if (userBId) {
       await db.delete(listeningHistory).where(eq(listeningHistory.userId, userBId));

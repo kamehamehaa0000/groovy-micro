@@ -282,6 +282,47 @@ async function runCatalogTests() {
     }
     console.log("   ✅ Server strictly blocks detaching a track from a SINGLE release");
 
+    // Verify Artist A cannot move their song onto Artist B's album or a nonexistent album
+    const artistBAlbumRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/albums",
+      headers: { authorization: `Bearer ${artistB.tokens.accessToken}` },
+      payload: {
+        title: "Coltrane Draft Release",
+        albumType: "EP",
+        coverImageUrl: "https://cdn.groovy.test/covers/coltrane-draft.webp",
+      },
+    });
+    if (artistBAlbumRes.statusCode !== 201) {
+      throw new Error(`Artist B album creation failed: ${artistBAlbumRes.body}`);
+    }
+    const artistBAlbum = JSON.parse(artistBAlbumRes.body);
+
+    const hijackAlbumRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/songs/${track1.id}`,
+      headers: { authorization: `Bearer ${artistA.tokens.accessToken}` },
+      payload: { albumId: artistBAlbum.id },
+    });
+    if (hijackAlbumRes.statusCode !== 403) {
+      throw new Error(
+        `Expected 403 when assigning song to another artist's album, got ${hijackAlbumRes.statusCode}: ${hijackAlbumRes.body}`
+      );
+    }
+
+    const missingAlbumRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/songs/${track1.id}`,
+      headers: { authorization: `Bearer ${artistA.tokens.accessToken}` },
+      payload: { albumId: "99999999-9999-4999-8999-999999999999" },
+    });
+    if (missingAlbumRes.statusCode !== 404) {
+      throw new Error(
+        `Expected 404 when assigning song to nonexistent album, got ${missingAlbumRes.statusCode}: ${missingAlbumRes.body}`
+      );
+    }
+    console.log("   ✅ Cross-artist album hijack and nonexistent album reassignment blocked");
+
     // Verify album totals decremented
     const albumAfterDetachRes = await app.inject({
       method: "GET",

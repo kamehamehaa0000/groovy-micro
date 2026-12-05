@@ -22,6 +22,13 @@ export function GlobalAudioEngine() {
   const isSourceChangingRef = useRef<boolean>(false);
   const lastHeartbeatTimeRef = useRef<number>(0);
 
+  const sendTelemetryIfAuthed = (
+    payload: Parameters<typeof playerApi.sendTelemetry>[0]
+  ) => {
+    if (!useAuthStore.getState().isAuthenticated) return;
+    playerApi.sendTelemetry(payload).catch(() => {});
+  };
+
   // Hand the media element to the playback clock. The clock samples it on every
   // animation frame, which is what makes the seek bar move smoothly instead of
   // stepping with the ~4 Hz `timeupdate` event.
@@ -177,16 +184,14 @@ export function GlobalAudioEngine() {
       const prevTrackId = lastTrackIdRef.current;
       const prevTime = audio.currentTime || 0;
       if (prevTime < 5 && qualifiedReportedTrackIdRef.current !== prevTrackId) {
-        playerApi
-          .sendTelemetry({
-            songId: prevTrackId,
-            durationListenedSeconds: Math.floor(prevTime),
-            completed: false,
-            countPlay: false,
-            skipped: true,
-            skipDurationSeconds: Math.max(1, Math.floor(prevTime)),
-          })
-          .catch(() => {});
+        sendTelemetryIfAuthed({
+          songId: prevTrackId,
+          durationListenedSeconds: Math.floor(prevTime),
+          completed: false,
+          countPlay: false,
+          skipped: true,
+          skipDurationSeconds: Math.max(1, Math.floor(prevTime)),
+        });
       }
     }
 
@@ -450,16 +455,14 @@ export function GlobalAudioEngine() {
         const prevTrackId = lastTrackIdRef.current;
         const prevTime = audio.currentTime || 0;
         if (prevTime < 5 && qualifiedReportedTrackIdRef.current !== prevTrackId) {
-          playerApi
-            .sendTelemetry({
-              songId: prevTrackId,
-              durationListenedSeconds: Math.floor(prevTime),
-              completed: false,
-              countPlay: false,
-              skipped: true,
-              skipDurationSeconds: Math.max(1, Math.floor(prevTime)),
-            })
-            .catch(() => {});
+          sendTelemetryIfAuthed({
+            songId: prevTrackId,
+            durationListenedSeconds: Math.floor(prevTime),
+            completed: false,
+            countPlay: false,
+            skipped: true,
+            skipDurationSeconds: Math.max(1, Math.floor(prevTime)),
+          });
         }
       }
       audio.pause();
@@ -707,14 +710,12 @@ export function GlobalAudioEngine() {
       qualifiedReportedTrackIdRef.current !== currentTrack.id
     ) {
       qualifiedReportedTrackIdRef.current = currentTrack.id;
-      playerApi
-        .sendTelemetry({
-          songId: currentTrack.id,
-          durationListenedSeconds: Math.floor(currentTime),
-          completed: false,
-          countPlay: true,
-        })
-        .catch(() => {});
+      sendTelemetryIfAuthed({
+        songId: currentTrack.id,
+        durationListenedSeconds: Math.floor(currentTime),
+        completed: false,
+        countPlay: true,
+      });
     }
   }, [currentTime, currentTrack, playbackStatus, isRemote]);
 
@@ -858,14 +859,12 @@ export function GlobalAudioEngine() {
         if (isRemote) return;
         if (currentTrack) {
           const alreadyCounted = qualifiedReportedTrackIdRef.current === currentTrack.id;
-          playerApi
-            .sendTelemetry({
-              songId: currentTrack.id,
-              durationListenedSeconds: Math.floor(audioRef.current?.currentTime || 0),
-              completed: true,
-              countPlay: !alreadyCounted,
-            })
-            .catch(() => {});
+          sendTelemetryIfAuthed({
+            songId: currentTrack.id,
+            durationListenedSeconds: Math.floor(audioRef.current?.currentTime || 0),
+            completed: true,
+            countPlay: !alreadyCounted,
+          });
         }
 
         const { activeRoom, isHost, jamQueue, removeFromJamQueue } = useJamStore.getState();

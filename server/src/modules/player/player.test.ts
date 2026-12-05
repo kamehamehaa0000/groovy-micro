@@ -26,6 +26,7 @@ async function runTests() {
   const password = "TestPassword123!";
   let userId = "";
   let testSongId = "";
+  let tappedSongId = "";
   let testArtistId = "";
 
   try {
@@ -86,7 +87,20 @@ async function runTests() {
       })
       .returning();
     testSongId = testSong.id;
-    console.log("   ✅ Created a personal test song:", testSong.id, testSong.title);
+
+    const [tappedSong] = await db
+      .insert(songs)
+      .values({
+        artistId: testArtist.id,
+        scope: "PERSONAL",
+        uploaderUserId: userId,
+        title: "Tapped On A Remote",
+        slug: `tapped-remote-${Date.now()}`,
+        durationSeconds: 210,
+      })
+      .returning();
+    tappedSongId = tappedSong.id;
+    console.log("   ✅ Created personal test songs:", testSong.id, testSong.title);
 
   // 2. Test Device A Heartbeat (Start Playback)
   console.log("\n2️⃣ Device A sends playback heartbeat...");
@@ -200,8 +214,35 @@ async function runTests() {
   }
   console.log("   ✅ Device A superseded correctly by Device B");
 
-  // 7. Test Qualified Play Telemetry (30s Rule)
-  console.log("\n7️⃣ Reporting 30s qualified play telemetry...");
+  // 7. Test Qualified Play Telemetry (30s Rule) & Security Guards
+  console.log("\n7️⃣ Reporting 30s qualified play telemetry & security guards...");
+  const unauthTelemetryRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/player/telemetry/play",
+    payload: {
+      songId: testSong.id,
+      durationListenedSeconds: 35,
+      completed: false,
+    },
+  });
+  if (unauthTelemetryRes.statusCode !== 401) {
+    throw new Error(`Expected unauthenticated telemetry to be 401, got ${unauthTelemetryRes.statusCode}`);
+  }
+
+  const missingSongTelemetryRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/player/telemetry/play",
+    headers: { authorization: `Bearer ${accessToken}` },
+    payload: {
+      songId: "22222222-2222-4222-8222-222222222222",
+      durationListenedSeconds: 35,
+      completed: false,
+    },
+  });
+  if (missingSongTelemetryRes.statusCode !== 404) {
+    throw new Error(`Expected missing song telemetry to be 404, got ${missingSongTelemetryRes.statusCode}`);
+  }
+
   const telemetryRes = await app.inject({
     method: "POST",
     url: "/api/v1/player/telemetry/play",
@@ -213,10 +254,38 @@ async function runTests() {
     },
   });
 
-  if (telemetryRes.statusCode !== 200) {
+  if (telemetryRes.statusCode !== 200 || telemetryRes.json().counted !== true) {
     throw new Error(`Telemetry play report failed: ${telemetryRes.body}`);
   }
-  console.log("   ✅ Telemetry recorded in Redis buffer & PostgreSQL");
+
+  const duplicateTelemetryRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/player/telemetry/play",
+    headers: { authorization: `Bearer ${accessToken}` },
+    payload: {
+      songId: testSong.id,
+      durationListenedSeconds: 35,
+      completed: false,
+    },
+  });
+  if (
+    duplicateTelemetryRes.statusCode !== 200 ||
+    duplicateTelemetryRes.json().deduplicated !== true ||
+    duplicateTelemetryRes.json().counted !== false
+  ) {
+    throw new Error(`Expected duplicate immediate telemetry to deduplicate, got ${duplicateTelemetryRes.body}`);
+  }
+
+  // Also verify GET /history?limit=abc doesn't fail with NaN Postgres error
+  const badLimitHistoryRes = await app.inject({
+    method: "GET",
+    url: "/api/v1/player/history?limit=abc",
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  if (badLimitHistoryRes.statusCode !== 200) {
+    throw new Error(`Expected GET /history?limit=abc to recover cleanly, got ${badLimitHistoryRes.statusCode}`);
+  }
+  console.log("   ✅ Telemetry auth/existence/cooldown & history limit guards verified");
 
   // 8. Test Recent Listening History API
   console.log("\n8️⃣ Querying recent listening history...");
@@ -907,17 +976,41 @@ async function runTests() {
   console.log("   ✅ An unknown command is rejected as a bad request");
 
   // 12i. Rule B7 (Spotify semantics): a Remote picking a song plays it *on the
-  //      Speaker*. The server moves the session's content itself so every device
-  //      converges from one broadcast, and the Speaker still receives the
-  //      command that swaps its audio and adopts the tapped context.
+  //      Speaker*. The server validates and hydrates DB track fields, moves the
+  //      session's content so every device converges from one broadcast, and the
+  //      Speaker still receives the command that swaps its audio and adopts the
+  //      tapped context.
+  const spoofedTrackRes = await postCommand({
+    type: "PLAY_TRACK",
+    payload: {
+      track: {
+        id: "33333333-3333-4333-8333-333333333333",
+        title: "Nonexistent Track",
+        artistId: testArtistId,
+        artistName: "Fake",
+        durationSeconds: 100,
+        audioUrl: "https://evil.example/payload.mp3",
+      },
+    },
+  });
+  if (
+    spoofedTrackRes.statusCode !== 404 ||
+    spoofedTrackRes.json().reason !== "TRACK_UNAVAILABLE"
+  ) {
+    throw new Error(
+      `Expected unknown PLAY_TRACK track to be rejected with 404, got ${spoofedTrackRes.statusCode} ${spoofedTrackRes.body}`
+    );
+  }
+
   received.length = 0;
   const revisionBeforePlayTrack = (await readSession()).session.revision;
   const tappedTrack = {
-    id: "11111111-1111-4111-8111-111111111111",
-    title: "Tapped On A Remote",
+    id: tappedSongId,
+    title: "Spoofed Client Title",
     artistId: testArtistId,
     artistName: "Telemetry Artist",
-    durationSeconds: 210,
+    durationSeconds: 999,
+    audioUrl: "https://evil.example/spoof.mp3",
   };
   const playTrackBody = (
     await postCommand({
@@ -937,9 +1030,13 @@ async function runTests() {
     );
   }
   const trackEvent = await waitFor("SESSION_STATE");
-  if (trackEvent.session?.playback?.track?.id !== tappedTrack.id) {
+  if (
+    trackEvent.session?.playback?.track?.id !== tappedTrack.id ||
+    trackEvent.session?.playback?.track?.title !== "Tapped On A Remote" ||
+    trackEvent.session?.playback?.track?.audioUrl !== null
+  ) {
     throw new Error(
-      `Expected the session to move to the tapped song, got ${JSON.stringify(trackEvent.session?.playback?.track)}`
+      `Expected DB-hydrated track on session, got ${JSON.stringify(trackEvent.session?.playback?.track)}`
     );
   }
   if (trackEvent.session.playback.isPlaying !== true) {
@@ -957,13 +1054,44 @@ async function runTests() {
   if (
     trackCommand.command !== "PLAY_TRACK" ||
     trackCommand.deviceId !== speakerDevice ||
-    trackCommand.payload?.track?.id !== tappedTrack.id
+    trackCommand.payload?.track?.id !== tappedTrack.id ||
+    trackCommand.payload?.track?.audioUrl !== null
   ) {
     throw new Error(
-      `Expected PLAY_TRACK to be relayed to the Speaker with the track, got ${JSON.stringify(trackCommand)}`
+      `Expected PLAY_TRACK to be relayed to the Speaker with DB-hydrated track, got ${JSON.stringify(trackCommand)}`
     );
   }
-  console.log("   ✅ A Remote's song pick moves the session and reaches the Speaker");
+
+  // 12j. PLAY with positionMs while already playing must still seek & bump revision
+  const revBeforePlaySeek = (await readSession()).session.revision;
+  const playSeekBody = (
+    await postCommand({ type: "PLAY", payload: { positionMs: 45000 } })
+  ).json();
+  if (!playSeekBody.ok) {
+    throw new Error(`Expected PLAY+positionMs while playing to succeed, got ${JSON.stringify(playSeekBody)}`);
+  }
+  const afterPlaySeek = await readSession();
+  if (
+    afterPlaySeek.session.revision <= revBeforePlaySeek ||
+    afterPlaySeek.livePositionMs < 45000
+  ) {
+    throw new Error(`Expected PLAY+positionMs while playing to seek & bump revision, got ${JSON.stringify(afterPlaySeek)}`);
+  }
+
+  // 12k. SET_SHUFFLE & SET_REPEAT apply server-side and broadcast SESSION_STATE
+  received.length = 0;
+  await postCommand({ type: "SET_SHUFFLE", payload: { shuffle: true } });
+  const shuffleEvent = await waitFor("SESSION_STATE");
+  if (shuffleEvent.session?.context?.shuffle !== true) {
+    throw new Error(`Expected SET_SHUFFLE to update server session context, got ${JSON.stringify(shuffleEvent.session?.context)}`);
+  }
+  received.length = 0;
+  await postCommand({ type: "SET_REPEAT", payload: { repeat: "one" } });
+  const repeatEvent = await waitFor("SESSION_STATE");
+  if (repeatEvent.session?.context?.repeat !== "one") {
+    throw new Error(`Expected SET_REPEAT to update server session context, got ${JSON.stringify(repeatEvent.session?.context)}`);
+  }
+  console.log("   ✅ A Remote's PLAY_TRACK, PLAY+seek, SET_SHUFFLE, and SET_REPEAT work & hydrate from DB");
 
   // 12h. An unreachable Speaker fails fast rather than hanging (rule B3).
   await redis.zrem(
@@ -1422,6 +1550,92 @@ async function runTests() {
   }
   console.log("   ✅ A push onto a stale revision is refused as a conflict");
 
+  // 13i. Superseding an in-flight push must not overwrite the revert revision bump
+  setTransferTtlMs(5000);
+  const firstPush = (
+    await postTransfer({
+      deviceId: phoneDevice,
+      instanceId: phoneInstance,
+      transferId: "xfer-supersede-1",
+      targetDeviceId: tabletDevice,
+    })
+  ).json();
+  if (!firstPush.ok) {
+    throw new Error(`Expected initial push for supersede test to succeed, got ${JSON.stringify(firstPush)}`);
+  }
+  const midRevision = (await readSessionAs(phoneDevice, phoneInstance)).session.revision;
+  const supersedePush = (
+    await postTransfer({
+      deviceId: phoneDevice,
+      instanceId: phoneInstance,
+      transferId: "xfer-supersede-2",
+      targetDeviceId: speakerDevice,
+    })
+  ).json();
+  if (!supersedePush.ok) {
+    throw new Error(`Expected superseding push to succeed, got ${JSON.stringify(supersedePush)}`);
+  }
+  const postSupersedeSession = (await readSessionAs(phoneDevice, phoneInstance)).session;
+  // Both revertTransferLocked (+1) and the new transfer (+1) bump revision -> >= midRevision + 2
+  if (postSupersedeSession.revision < midRevision + 2) {
+    throw new Error(
+      `Expected superseding transfer to preserve revert revision bump (>= ${midRevision + 2}), got ${postSupersedeSession.revision}`
+    );
+  }
+  await postConfirm({
+    deviceId: speakerDevice,
+    instanceId: speakerInstance,
+    transferId: "xfer-supersede-2",
+    ok: true,
+    isPlaying: false,
+  });
+  resetTransferTtlMs();
+  console.log("   ✅ Superseding an in-flight transfer preserves revision monotonically");
+
+  // 14. PUT /state validation, Redis TTLs & forgetDevice cleanup
+  const invalidStateRes = await app.inject({
+    method: "PUT",
+    url: "/api/v1/player/state",
+    headers: authHeaders,
+    payload: {
+      currentTrack: {
+        id: "44444444-4444-4444-8444-444444444444",
+        title: "Missing",
+        artistId: testArtistId,
+        artistName: "Nobody",
+        durationSeconds: 120,
+      },
+      playbackPosition: 0,
+    },
+  });
+  if (invalidStateRes.statusCode !== 404) {
+    throw new Error(`Expected PUT /state with missing track to return 404, got ${invalidStateRes.statusCode}`);
+  }
+
+  const onlineTtl = await redis.ttl(cacheKeys.player.online(userId));
+  const devicesTtl = await redis.ttl(cacheKeys.player.devices(userId));
+  if (onlineTtl <= 0 || devicesTtl <= 0) {
+    throw new Error(`Expected positive Redis TTLs on online (${onlineTtl}) and devices (${devicesTtl})`);
+  }
+
+  await app.inject({
+    method: "DELETE",
+    url: `/api/v1/player/devices/${speakerDevice}`,
+    headers: authHeaders,
+  });
+  const unlockedForSpeaker = await redis.hget(
+    cacheKeys.player.unlocked(userId),
+    `${speakerDevice}|${speakerInstance}`
+  );
+  if (unlockedForSpeaker !== null) {
+    throw new Error(`Expected forgetDevice to clear unlocked state, got ${unlockedForSpeaker}`);
+  }
+  const afterForgetSession = (await readSessionAs(phoneDevice, phoneInstance)).session;
+  if (afterForgetSession?.speaker !== null) {
+    throw new Error(`Expected forgetDevice to detach active Speaker, got ${JSON.stringify(afterForgetSession?.speaker)}`);
+  }
+  console.log("   ✅ PUT /state guard, Redis TTLs, and forgetDevice cleanup verified");
+
   await subscriber.unsubscribe(eventChannel).catch(() => {});
   await subscriber.quit().catch(() => {});
 
@@ -1436,6 +1650,11 @@ async function runTests() {
       // row (which clears its listening-history rows via cascade) is the whole cleanup.
       await db.delete(songs).where(eq(songs.id, testSongId));
       await redis.del(`groovy:telemetry:song_plays:${testSongId}`);
+      await redis.del(cacheKeys.player.songMeta(testSongId));
+    }
+    if (tappedSongId) {
+      await db.delete(songs).where(eq(songs.id, tappedSongId));
+      await redis.del(cacheKeys.player.songMeta(tappedSongId));
     }
     if (testArtistId) {
       await db.delete(artistProfiles).where(eq(artistProfiles.id, testArtistId));
@@ -1454,7 +1673,10 @@ async function runTests() {
         `groovy:player:devices:${userId}`,
         `groovy:player:unlocked:${userId}`,
         `groovy:player:transfer:${userId}`,
-        `groovy:player:history:${userId}`
+        `groovy:player:history:${userId}`,
+        cacheKeys.player.privacy(userId),
+        cacheKeys.telemetry.playCooldown(userId, testSongId),
+        cacheKeys.telemetry.playCooldown(userId, tappedSongId)
       );
     }
     await app.close();

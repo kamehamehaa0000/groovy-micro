@@ -14,6 +14,7 @@ async function runTests() {
   const newPassword = "NewSecurePassword456!";
   let userId = "";
   let followerUserId = "";
+  let oauthUserId = "";
   let testPlaylistId = "";
 
   try {
@@ -375,14 +376,87 @@ async function runTests() {
   }
   console.log("   ✅ Status 200 OK: Owner can always access their own PRIVATE library\n");
 
+  // 13. Security checks on PATCH /users/password: OAuth-only user + suspended user + hasPassword flag
+  console.log("1️⃣3️⃣ Testing OAuth-only & suspended guards on PATCH /users/password...");
+  const mePasswordRes = await app.inject({
+    method: "GET",
+    url: "/api/v1/auth/me",
+    headers: { authorization: `Bearer ${freshAccessToken}` },
+  });
+  if (
+    mePasswordRes.statusCode !== 200 ||
+    JSON.parse(mePasswordRes.body).user?.hasPassword !== true
+  ) {
+    throw new Error(`Expected /auth/me to report hasPassword: true, got ${mePasswordRes.body}`);
+  }
+
+  const [oauthUser] = await db
+    .insert(users)
+    .values({
+      email: `oauth_only_${Date.now()}@groovy.test`,
+      displayName: "OAuth Only User",
+      googleId: `google-${Date.now()}`,
+      passwordHash: null,
+      isEmailVerified: true,
+      role: "LISTENER",
+      isActive: true,
+      tokenVersion: 0,
+    })
+    .returning();
+  oauthUserId = oauthUser.id;
+
+  const oauthTokens = await authService.issueTokenPair({
+    id: oauthUser.id,
+    email: oauthUser.email,
+    role: "LISTENER",
+    tokenVersion: 0,
+  });
+
+  const meOAuthRes = await app.inject({
+    method: "GET",
+    url: "/api/v1/auth/me",
+    headers: { authorization: `Bearer ${oauthTokens.accessToken}` },
+  });
+  if (
+    meOAuthRes.statusCode !== 200 ||
+    JSON.parse(meOAuthRes.body).user?.hasPassword !== false
+  ) {
+    throw new Error(`Expected /auth/me to report hasPassword: false for OAuth user, got ${meOAuthRes.body}`);
+  }
+
+  const oauthSetPassRes = await app.inject({
+    method: "PATCH",
+    url: "/api/v1/users/password",
+    headers: { authorization: `Bearer ${oauthTokens.accessToken}` },
+    payload: { newPassword },
+  });
+  if (oauthSetPassRes.statusCode !== 400) {
+    throw new Error(`Expected 400 when OAuth-only user attempts direct PATCH /users/password, got ${oauthSetPassRes.statusCode}`);
+  }
+
+  // Suspended user guard inside updatePassword directly (even bypassing requireAuth cache)
+  await db.update(users).set({ isActive: false }).where(eq(users.id, userId));
+  const suspendedUpdateRes = await app.inject({
+    method: "PATCH",
+    url: "/api/v1/users/password",
+    headers: { authorization: `Bearer ${freshAccessToken}` },
+    payload: { currentPassword: newPassword, newPassword: initialPassword },
+  });
+  if (suspendedUpdateRes.statusCode !== 403) {
+    throw new Error(`Expected 403 for suspended user password update, got ${suspendedUpdateRes.statusCode}`);
+  }
+  await db.update(users).set({ isActive: true }).where(eq(users.id, userId));
+  await redis.del(cacheKeys.auth.suspended(userId));
+  console.log("   ✅ OAuth-only and suspended account password protections verified\n");
+
   console.log("\n🎉 ALL USERS & STORAGE INTEGRATION TESTS PASSED! 🚀");
   } finally {
     console.log("🧹 Cleaning up user test records...");
     if (testPlaylistId) {
       await db.delete(playlists).where(eq(playlists.id, testPlaylistId));
     }
-    if (userId || followerUserId) {
-      const uIds = [userId, followerUserId].filter(Boolean);
+    if (userId || followerUserId || oauthUserId) {
+      const uIds = [userId, followerUserId, oauthUserId].filter(Boolean);
       for (const uId of uIds) {
         await db.delete(userFollows).where(
           or(eq(userFollows.followerId, uId), eq(userFollows.followingId, uId))
@@ -390,9 +464,13 @@ async function runTests() {
         await db.delete(playlists).where(eq(playlists.ownerId, uId));
         await db.delete(outboxEvents).where(eq(outboxEvents.aggregateId, uId));
         await db.delete(users).where(eq(users.id, uId));
-        await redis.del(cacheKeys.social.userFollowing(uId));
-        await redis.del(cacheKeys.social.userFollowers(uId));
-        await redis.del(cacheKeys.social.incomingRequests(uId));
+        await redis.del(
+          cacheKeys.social.userFollowing(uId),
+          cacheKeys.social.userFollowers(uId),
+          cacheKeys.social.incomingRequests(uId),
+          cacheKeys.profile.self(uId),
+          cacheKeys.auth.suspended(uId),
+        );
       }
     }
     await app.close();

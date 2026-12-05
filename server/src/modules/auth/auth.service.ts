@@ -78,6 +78,7 @@ export interface CurrentUserProfile {
   preferredLanguages?: string[]
   role: UserRole
   isEmailVerified: boolean
+  hasPassword: boolean
   isPrivateAccount: boolean
   listeningActivityPrivacy: string
   libraryPrivacy: string
@@ -860,7 +861,10 @@ export class AuthService {
       REFRESH_TOKEN_TTL_SEC,
     )
 
-    await redis.del(`pwd_reset_cooldown:${user.email}`)
+    await redis.del(
+      `pwd_reset_cooldown:${user.email}`,
+      cacheKeys.profile.self(userId),
+    )
 
     return {
       success: true,
@@ -1027,7 +1031,7 @@ export class AuthService {
     const cacheKey = cacheKeys.profile.self(userId)
     const cached = await cacheManager.get<CachedCurrentUserProfile>(cacheKey)
 
-    if (cached) {
+    if (cached && typeof cached.hasPassword === 'boolean') {
       // Rehydrate the two timestamps so callers see one shape on hit or miss.
       return {
         ...cached,
@@ -1065,6 +1069,7 @@ export class AuthService {
         city: users.city,
         preferredLanguages: users.preferredLanguages,
         role: users.role,
+        passwordHash: users.passwordHash,
         isEmailVerified: users.isEmailVerified,
         isPrivateAccount: users.isPrivateAccount,
         listeningActivityPrivacy: users.listeningActivityPrivacy,
@@ -1122,6 +1127,7 @@ export class AuthService {
       preferredLanguages: user.preferredLanguages ?? [],
       role: effectiveRole,
       isEmailVerified: user.isEmailVerified,
+      hasPassword: Boolean(user.passwordHash),
       isPrivateAccount: user.isPrivateAccount,
       listeningActivityPrivacy: user.listeningActivityPrivacy,
       libraryPrivacy: user.libraryPrivacy,

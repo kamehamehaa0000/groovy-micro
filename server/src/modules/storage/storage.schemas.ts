@@ -25,6 +25,7 @@ export const presignedUrlSchema = z.object({
     .string()
     .regex(SAFE_FILE_EXT_REGEX, "Invalid fileExtension format"),
   fileSizeBytes: z.number().int().positive("fileSizeBytes must be positive"),
+  scope: z.enum(["PERSONAL", "GLOBAL"]).default("PERSONAL"),
 });
 
 export const batchPresignedUrlsSchema = z.object({

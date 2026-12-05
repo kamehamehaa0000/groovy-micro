@@ -15,7 +15,12 @@ export const notificationTypeSchema = z.enum([
 ]);
 
 export const getNotificationsQuerySchema = z.object({
-  cursor: z.string().optional(),
+  cursor: z
+    .string()
+    .refine((val) => !Number.isNaN(Date.parse(val)), {
+      message: "Invalid cursor timestamp",
+    })
+    .optional(),
   limit: z.coerce.number().min(1).max(50).default(20),
   filter: z
     .enum(["all", "unread", "social", "comments", "releases", "system"])

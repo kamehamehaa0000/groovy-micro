@@ -6,7 +6,8 @@ import {
   updateNotificationPreferencesSchema,
 } from "./notification.schemas";
 import { requireAuth, requireStreamAuth } from "../auth/auth.guards";
-import { redis } from "../../index";
+import { cacheKeys } from "../../lib/cache/keys";
+import { ssePubSubHub, resolveSseCorsOrigin } from "../../lib/sse/pubsub-hub";
 
 export const notificationRoutes: FastifyPluginAsync = async (fastify) => {
   const notificationService = new NotificationService();
@@ -46,7 +47,7 @@ export const notificationRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [requireAuth] },
     async (request, reply) => {
       const count = await notificationService.getUnreadCount(request.user.id);
-      return reply.status(200).send({ unreadCount: count });
+      return reply.status(200).send({ count, unreadCount: count });
     }
   );
 
@@ -135,53 +136,60 @@ export const notificationRoutes: FastifyPluginAsync = async (fastify) => {
     { preHandler: [requireStreamAuth] },
     async (request, reply) => {
       const userId = request.user.id;
-    const channelName = `notifications:events:${userId}`;
+      const channelName = cacheKeys.notifications.events(userId);
+      let closed = false;
 
-    // Set SSE headers
-    reply.raw.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-transform",
-      "Connection": "keep-alive",
-      "X-Accel-Buffering": "no",
-      "Access-Control-Allow-Origin": request.headers.origin || "*",
-      "Access-Control-Allow-Credentials": "true",
-    });
+      // Set SSE headers with strict origin allowlist
+      reply.raw.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+        "Access-Control-Allow-Origin": resolveSseCorsOrigin(request.headers.origin),
+        "Access-Control-Allow-Credentials": "true",
+        "Vary": "Origin",
+      });
 
-    // Send initial connection event with current unread count
-    const initialUnread = await notificationService.getUnreadCount(userId);
-    reply.raw.write(
-      `data: ${JSON.stringify({ type: "CONNECTED", unreadCount: initialUnread })}\n\n`
-    );
+      let pingInterval: ReturnType<typeof setInterval> | null = null;
+      let unsubscribe: (() => void) | null = null;
 
-    // Create a dedicated Redis subscriber connection
-    const sub = redis.duplicate();
-    await sub.connect().catch((err) => {
-      console.warn("[NotificationRoutes] Redis subscriber connect deferred:", err);
-    });
+      request.raw.on("close", () => {
+        closed = true;
+        if (pingInterval) clearInterval(pingInterval);
+        unsubscribe?.();
+      });
 
-    await sub.subscribe(channelName, (err) => {
-      if (err) {
-        console.error(`[NotificationRoutes] Failed to subscribe to channel ${channelName}:`, err);
+      // Send initial named connection event with current unread count
+      const initialUnread = await notificationService.getUnreadCount(userId);
+      if (closed) return;
+      reply.raw.write(
+        `event: connected\ndata: ${JSON.stringify({ type: "CONNECTED", unreadCount: initialUnread })}\n\n`
+      );
+
+      // Share a single process-wide Redis Pub/Sub subscriber across all SSE tabs
+      unsubscribe = await ssePubSubHub.subscribe(channelName, (message) => {
+        if (closed) return;
+        let eventName = "notification_sync";
+        try {
+          const parsed = JSON.parse(message) as { type?: string };
+          if (parsed?.type === "NOTIFICATION_CREATED") {
+            eventName = "notification";
+          }
+        } catch {}
+        reply.raw.write(`event: ${eventName}\ndata: ${message}\n\n`);
+      });
+
+      if (closed) {
+        unsubscribe();
+        return;
       }
-    });
 
-    // Forward Redis channel messages to HTTP SSE stream
-    sub.on("message", (channel, message) => {
-      if (channel === channelName) {
-        reply.raw.write(`data: ${message}\n\n`);
-      }
-    });
-
-    // Keep-alive heartbeat ping every 25 seconds
-    const pingInterval = setInterval(() => {
-      reply.raw.write(": ping\n\n");
-    }, 25000);
-
-    // Clean up when client disconnects
-    request.raw.on("close", () => {
-      clearInterval(pingInterval);
-      sub.unsubscribe(channelName).catch(() => {});
-      sub.quit().catch(() => {});
-    });
-  });
+      // Keep-alive heartbeat ping every 25 seconds
+      pingInterval = setInterval(() => {
+        if (!closed) {
+          reply.raw.write(": ping\n\n");
+        }
+      }, 25000);
+    }
+  );
 };

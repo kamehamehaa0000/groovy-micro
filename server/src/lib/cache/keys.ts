@@ -117,10 +117,15 @@ export const cacheKeys = {
      */
     command: (userId: string, commandId: string) =>
       `groovy:player:command:${userId}:${commandId}`,
+    sessionLock: (userId: string) => `groovy:player:session_lock:${userId}`,
+    privacy: (userId: string) => `groovy:player:privacy:${userId}`,
+    songMeta: (songId: string) => `groovy:player:song_meta:${songId}`,
     presence: (userId: string) => `groovy:presence:user:${userId}`,
   },
   telemetry: {
     songPlaysBuffer: () => `groovy:telemetry:song_plays`,
+    playCooldown: (userId: string, songId: string) =>
+      `groovy:telemetry:cooldown:${userId}:${songId}`,
   },
   recommendations: {
     globalVersion: () => `groovy:rec:global_version`,
@@ -275,6 +280,14 @@ export const cacheKeys = {
   users: {
     lockerSearchPref: (userId: string) =>
       `groovy:user:${userId}:locker_search_pref`,
+  },
+  notifications: {
+    unread: (userId: string) => `groovy:notifications:unread:${userId}`,
+    events: (userId: string) => `groovy:notifications:events:${userId}`,
+  },
+  storage: {
+    globalAudioPresignRate: (userId: string) =>
+      `groovy:storage:global_audio_presign:${userId}`,
   },
 } as const;
 

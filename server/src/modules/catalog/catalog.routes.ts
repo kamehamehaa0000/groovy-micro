@@ -601,9 +601,19 @@ export const songsRoutes: FastifyPluginAsync = async (fastify) => {
         );
         return reply.status(200).send(updated);
       } catch (err: any) {
-        return reply.status(400).send({
-          statusCode: 400,
-          error: "Bad Request",
+        const statusCode =
+          err?.statusCode === 403 || err?.statusCode === 404
+            ? err.statusCode
+            : 400;
+        const errorLabel =
+          statusCode === 403
+            ? "Forbidden"
+            : statusCode === 404
+              ? "Not Found"
+              : "Bad Request";
+        return reply.status(statusCode).send({
+          statusCode,
+          error: errorLabel,
           message: err.message || "Failed to update song",
         });
       }

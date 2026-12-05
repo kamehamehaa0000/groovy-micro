@@ -126,24 +126,33 @@ export class UsersService {
       throw this.fastify.httpErrors.notFound('User not found')
     }
 
-    // 1. If account has existing password, verify current password
-    if (user.passwordHash) {
-      if (!input.currentPassword) {
-        throw this.fastify.httpErrors.badRequest(
-          'Current password is required to change password',
-        )
-      }
+    if (!user.isActive) {
+      await redis.set(cacheKeys.auth.suspended(userId), '1', 'EX', 300)
+      throw this.fastify.httpErrors.forbidden('Account has been suspended')
+    }
 
-      const isCurrentValid = await verifyPassword(
-        input.currentPassword,
-        user.passwordHash,
+    // 1. OAuth-only accounts must set an initial password via verified email reset
+    if (!user.passwordHash) {
+      throw this.fastify.httpErrors.badRequest(
+        'This account uses social sign-in and does not have a password set yet. Use Forgot Password to verify your email and set a password.',
       )
+    }
 
-      if (!isCurrentValid) {
-        throw this.fastify.httpErrors.unauthorized(
-          'Current password does not match',
-        )
-      }
+    if (!input.currentPassword) {
+      throw this.fastify.httpErrors.badRequest(
+        'Current password is required to change password',
+      )
+    }
+
+    const isCurrentValid = await verifyPassword(
+      input.currentPassword,
+      user.passwordHash,
+    )
+
+    if (!isCurrentValid) {
+      throw this.fastify.httpErrors.unauthorized(
+        'Current password does not match',
+      )
     }
 
     // 2. Hash new password with Argon2id
@@ -282,6 +291,15 @@ export class UsersService {
     if (input.lockerIncludeInSearch !== undefined) {
       await redis
         .del(cacheKeys.users.lockerSearchPref(userId))
+        .catch(() => null);
+    }
+
+    if (
+      input.listeningActivityPrivacy !== undefined ||
+      input.lockerIncludeInRecentlyPlayed !== undefined
+    ) {
+      await redis
+        .del(cacheKeys.player.privacy(userId))
         .catch(() => null);
     }
 

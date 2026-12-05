@@ -391,6 +391,7 @@ export const catalogApi = {
         cleanupToken?: string;
       }>("/api/v1/storage/presigned-url", {
         category: "SONG_AUDIO_RAW",
+        scope: "GLOBAL",
         resourceId,
         mimeType: file.type || "audio/flac",
         fileExtension: ext,

@@ -119,15 +119,9 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
   },
 
   connectSSE: () => {
-    const auth = useAuthStore.getState();
-    if (!auth.isAuthenticated) {
+    if (!useAuthStore.getState().isAuthenticated) {
       return () => {};
     }
-
-    const token = auth.accessToken;
-    const url = `/api/v1/notifications/stream${
-      token ? `?token=${encodeURIComponent(token)}` : ""
-    }`;
 
     let eventSource: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -135,6 +129,14 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
 
     const setupConnection = () => {
       if (isDisposed) return;
+      const latestAuth = useAuthStore.getState();
+      if (!latestAuth.isAuthenticated) return;
+
+      // Always read the freshest access token on initial connect & reconnects
+      const token = latestAuth.accessToken;
+      const url = `/api/v1/notifications/stream${
+        token ? `?token=${encodeURIComponent(token)}` : ""
+      }`;
 
       try {
         eventSource = new EventSource(url, { withCredentials: true });
@@ -143,8 +145,15 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
           set({ sseConnected: true });
         };
 
-        eventSource.addEventListener("connected", () => {
+        eventSource.addEventListener("connected", (event) => {
           set({ sseConnected: true });
+          try {
+            const payload = JSON.parse(event.data) as { unreadCount?: number };
+            if (typeof payload.unreadCount === "number") {
+              set({ unreadCount: payload.unreadCount });
+              return;
+            }
+          } catch {}
           get().fetchUnreadCount();
         });
 
@@ -157,13 +166,41 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
               // Avoid duplicate insertion
               const exists = state.notifications.some((n) => n.id === incoming.id);
               return {
-                unreadCount: state.unreadCount + 1,
+                unreadCount: state.unreadCount + (exists ? 0 : 1),
                 notifications: exists ? state.notifications : [incoming, ...state.notifications],
               };
             });
           } catch (err) {
             console.error("[Notifications SSE] Failed to parse event payload:", err);
           }
+        });
+
+        eventSource.addEventListener("notification_sync", (event) => {
+          try {
+            const data = JSON.parse(event.data) as {
+              type?: string;
+              notificationId?: string;
+            };
+            if (data.type === "ALL_NOTIFICATIONS_READ") {
+              set((state) => ({
+                unreadCount: 0,
+                notifications: state.notifications.map((n) => ({
+                  ...n,
+                  isRead: true,
+                  readAt: n.readAt ?? new Date().toISOString(),
+                })),
+              }));
+            } else if (data.type === "NOTIFICATION_READ" && data.notificationId) {
+              set((state) => ({
+                unreadCount: Math.max(0, state.unreadCount - 1),
+                notifications: state.notifications.map((n) =>
+                  n.id === data.notificationId
+                    ? { ...n, isRead: true, readAt: n.readAt ?? new Date().toISOString() }
+                    : n
+                ),
+              }));
+            }
+          } catch {}
         });
 
         eventSource.onerror = () => {

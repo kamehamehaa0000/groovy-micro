@@ -1,8 +1,8 @@
 import type { FastifyPluginAsync } from "fastify";
 import { PlayerService } from "./player.service";
-import { requireAuth, requireStreamAuth, optionalAuth } from "../auth/auth.guards";
-import { redis } from "../../db/redis";
+import { requireAuth, requireStreamAuth } from "../auth/auth.guards";
 import { cacheKeys } from "../../lib/cache/keys";
+import { ssePubSubHub, resolveSseCorsOrigin } from "../../lib/sse/pubsub-hub";
 import {
   openPlayerStream,
   closePlayerStream,
@@ -55,15 +55,26 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      const snapshot = await playerService.savePlayerState(
-        request.user.id,
-        parseResult.data
-      );
+      try {
+        const snapshot = await playerService.savePlayerState(
+          request.user.id,
+          parseResult.data
+        );
 
-      return reply.status(200).send({
-        success: true,
-        state: snapshot,
-      });
+        return reply.status(200).send({
+          success: true,
+          state: snapshot,
+        });
+      } catch (err: any) {
+        if (err?.statusCode === 404) {
+          return reply.status(404).send({
+            statusCode: 404,
+            error: "Not Found",
+            message: err.message || "Track not found or unavailable",
+          });
+        }
+        throw err;
+      }
     }
   );
 
@@ -110,11 +121,19 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
 
   /**
    * POST /telemetry/play
-   * Records qualified play count after 30 seconds of playback.
+   * Records qualified play count after 30 seconds of playback (authenticated only).
    */
   fastify.post(
     "/telemetry/play",
-    { preHandler: [optionalAuth] },
+    {
+      preHandler: [requireAuth],
+      config: {
+        rateLimit: {
+          max: process.env.NODE_ENV === "test" ? 1000 : 30,
+          timeWindow: "1 minute",
+        },
+      },
+    },
     async (request, reply) => {
       const parseResult = telemetryPlaySchema.safeParse(request.body);
       if (!parseResult.success) {
@@ -126,11 +145,18 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      const userId = request.user?.id || null;
       const result = await playerService.recordPlayTelemetry(
-        userId,
+        request.user.id,
         parseResult.data
       );
+
+      if (!result.success && result.reason === "SONG_NOT_FOUND") {
+        return reply.status(404).send({
+          statusCode: 404,
+          error: "Not Found",
+          message: "Song not found or unavailable",
+        });
+      }
 
       return reply.status(200).send(result);
     }
@@ -163,7 +189,8 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
         filter?: "all" | "completed" | "personal";
       };
 
-      const limit = query.limit ? parseInt(query.limit, 10) : 50;
+      const parsedLimit = query.limit ? parseInt(query.limit, 10) : 50;
+      const limit = Number.isFinite(parsedLimit) ? parsedLimit : 50;
       const history = await playerService.getHistory(request.user.id, {
         cursor: query.cursor,
         limit,
@@ -377,6 +404,10 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
         parseResult.data
       );
 
+      if (!result.ok && result.reason === "TRACK_UNAVAILABLE") {
+        return reply.status(404).send(result);
+      }
+
       return reply.status(200).send(result);
     }
   );
@@ -504,78 +535,31 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
       const deviceId = query.deviceId ?? "";
       const instanceId = query.instanceId || deviceId || "";
       const channelName = cacheKeys.player.events(userId);
+      let closed = false;
 
       reply.raw.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache, no-transform",
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
-        "Access-Control-Allow-Origin": request.headers.origin || "*",
+        "Access-Control-Allow-Origin": resolveSseCorsOrigin(request.headers.origin),
         "Access-Control-Allow-Credentials": "true",
-      });
-
-      // `hello` is a full resync. Because it carries the whole session view, a
-      // client never has to reason about events it missed while offline: it
-      // simply replaces what it knows (design doc §6).
-      const view = await playerService.getSessionView(userId, {
-        deviceId: deviceId || null,
-        instanceId: instanceId || null,
-      });
-      const devices =
-        view?.devices ?? (await playerService.listDevices(userId, null));
-      reply.raw.write(
-        `data: ${JSON.stringify({
-          type: "hello",
-          session: view,
-          devices,
-          yourInstanceId: instanceId || null,
-          serverTime: Date.now(),
-        })}\n\n`
-      );
-
-      const sub = redis.duplicate();
-      await sub.connect().catch((err) => {
-        console.warn("[PlayerRoutes] Redis subscriber connect deferred:", err);
-      });
-      await sub.subscribe(channelName, (err) => {
-        if (err) {
-          console.error(
-            `[PlayerRoutes] Failed to subscribe to channel ${channelName}:`,
-            err
-          );
-        }
-      });
-
-      sub.on("message", (channel, message) => {
-        if (channel === channelName) reply.raw.write(`data: ${message}\n\n`);
+        "Vary": "Origin",
       });
 
       const trackable = deviceId.length > 0;
       const streamKey = trackable
         ? playerStreamKey(userId, deviceId, instanceId)
         : "";
-
-      // While the stream is open the server refreshes this device's liveness on
-      // its behalf, so a backgrounded Speaker is never mistaken for a gone one.
       let liveness: ReturnType<typeof setInterval> | null = null;
-      if (trackable) {
-        openPlayerStream(streamKey);
-        liveness = setInterval(() => {
-          playerService
-            .touchDevicePresence(userId, deviceId, instanceId)
-            .catch(() => {});
-        }, 30_000);
-      }
-
-      const pingInterval = setInterval(() => {
-        reply.raw.write(": ping\n\n");
-      }, 25_000);
+      let pingInterval: ReturnType<typeof setInterval> | null = null;
+      let unsubscribe: (() => void) | null = null;
 
       request.raw.on("close", () => {
-        clearInterval(pingInterval);
+        closed = true;
+        if (pingInterval) clearInterval(pingInterval);
         if (liveness) clearInterval(liveness);
-        sub.unsubscribe(channelName).catch(() => {});
-        sub.quit().catch(() => {});
+        unsubscribe?.();
 
         // The grace period is what makes a reload seamless: returning within it
         // cancels the timer, going away for good stands the session down so any
@@ -588,6 +572,55 @@ export const playerRoutes: FastifyPluginAsync = async (fastify) => {
           });
         }
       });
+
+      // `hello` is a full resync. Because it carries the whole session view, a
+      // client never has to reason about events it missed while offline: it
+      // simply replaces what it knows (design doc §6).
+      const view = await playerService.getSessionView(userId, {
+        deviceId: deviceId || null,
+        instanceId: instanceId || null,
+      });
+      const devices =
+        view?.devices ?? (await playerService.listDevices(userId, null));
+      if (closed) return;
+
+      reply.raw.write(
+        `data: ${JSON.stringify({
+          type: "hello",
+          session: view,
+          devices,
+          yourInstanceId: instanceId || null,
+          serverTime: Date.now(),
+        })}\n\n`
+      );
+
+      unsubscribe = await ssePubSubHub.subscribe(channelName, (message) => {
+        if (!closed) {
+          reply.raw.write(`data: ${message}\n\n`);
+        }
+      });
+
+      if (closed) {
+        unsubscribe();
+        return;
+      }
+
+      // While the stream is open the server refreshes this device's liveness on
+      // its behalf, so a backgrounded Speaker is never mistaken for a gone one.
+      if (trackable) {
+        openPlayerStream(streamKey);
+        liveness = setInterval(() => {
+          playerService
+            .touchDevicePresence(userId, deviceId, instanceId)
+            .catch(() => {});
+        }, 30_000);
+      }
+
+      pingInterval = setInterval(() => {
+        if (!closed) {
+          reply.raw.write(": ping\n\n");
+        }
+      }, 25_000);
     }
   );
 };

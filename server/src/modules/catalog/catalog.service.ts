@@ -1522,6 +1522,37 @@ export class CatalogService {
       });
     }
 
+    if (
+      typeof input.albumId === "string" &&
+      input.albumId !== existing.albumId
+    ) {
+      const [targetAlbum] = await db
+        .select({
+          id: albums.id,
+          artistId: albums.artistId,
+          scope: albums.scope,
+        })
+        .from(albums)
+        .where(and(eq(albums.id, input.albumId), isNull(albums.deletedAt)))
+        .limit(1);
+
+      if (!targetAlbum) {
+        const err = new Error("Target album not found") as Error & {
+          statusCode: number;
+        };
+        err.statusCode = 404;
+        throw err;
+      }
+
+      if (targetAlbum.artistId !== artist.id || targetAlbum.scope !== "GLOBAL") {
+        const err = new Error(
+          "You do not have permission to assign this song to the target album"
+        ) as Error & { statusCode: number };
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
 
     const updatedSong = await db.transaction(async (tx) => {
       const oldAlbumId = existing.albumId;

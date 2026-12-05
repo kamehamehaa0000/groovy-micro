@@ -51,6 +51,7 @@ function ProfileComponent() {
     isAuthenticated,
     isLoading,
     refreshProfile,
+    forgotPassword,
     logout,
     revokeAll,
   } = useAuthStore()
@@ -91,6 +92,8 @@ function ProfileComponent() {
   const [showPasswords, setShowPasswords] = useState(false)
   const [revokeOthers, setRevokeOthers] = useState(true)
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false)
+  const [isSendingPasswordSetup, setIsSendingPasswordSetup] = useState(false)
+  const [passwordSetupSent, setPasswordSetupSent] = useState(false)
 
   // Privacy & Social Circles State
   const [isPrivateAccount, setIsPrivateAccount] = useState(false)
@@ -321,6 +324,22 @@ function ProfileComponent() {
       notify.error(err.message || 'Failed to update password')
     } finally {
       setIsUpdatingPassword(false)
+    }
+  }
+
+  const handleSendPasswordSetupEmail = async () => {
+    if (!user?.email) return
+    setIsSendingPasswordSetup(true)
+    try {
+      const res = await forgotPassword(user.email)
+      setPasswordSetupSent(true)
+      notify.success(
+        res.message || 'Password setup instructions sent to your email.',
+      )
+    } catch (err: any) {
+      notify.error(err.message || 'Failed to send password setup email')
+    } finally {
+      setIsSendingPasswordSetup(false)
     }
   }
 
@@ -652,6 +671,11 @@ function ProfileComponent() {
             isUpdatingPassword,
             logout,
             revokeAll,
+            user.hasPassword !== false,
+            handleSendPasswordSetupEmail,
+            isSendingPasswordSetup,
+            passwordSetupSent,
+            user.email,
           )}
       </SettingsShell>
 
@@ -710,19 +734,46 @@ function SecurityTab(
   isUpdatingPassword: boolean,
   logout: () => Promise<void>,
   revokeAll: () => Promise<void>,
+  hasPassword: boolean,
+  handleSendPasswordSetupEmail: () => Promise<void>,
+  isSendingPasswordSetup: boolean,
+  passwordSetupSent: boolean,
+  userEmail: string,
 ): import('react').ReactNode {
   return (
     <div className="space-y-6 animate-in fade-in duration-150">
-      {/* Change Password */}
+      {/* Change / Set Password */}
       <div className="p-2 sm:p-4 rounded-2xl shadow-xs">
         <h3 className="font-sans font-bold text-title sm:text-lg text-foreground mb-1">
-          Change Password
+          {hasPassword ? 'Change Password' : 'Set a Password'}
         </h3>
         <p className="font-sans text-caption text-muted-foreground mb-5">
-          Update your account credentials to keep your session and collection
-          safe.
+          {hasPassword
+            ? 'Update your account credentials to keep your session and collection safe.'
+            : 'Your account uses Google sign-in and does not have a local password yet. Send a verification link to your email to create one.'}
         </p>
 
+        {!hasPassword ? (
+          <div className="space-y-3 rounded-xl border border-border bg-background/60 p-4">
+            <p className="font-sans text-caption text-muted-foreground">
+              {passwordSetupSent
+                ? `Password setup instructions were sent to ${userEmail}. Check your inbox to set a password.`
+                : `We will send a password setup link to ${userEmail}.`}
+            </p>
+            <button
+              type="button"
+              onClick={handleSendPasswordSetupEmail}
+              disabled={isSendingPasswordSetup}
+              className="w-full sm:w-auto bg-foreground text-background font-eyebrow text-eyebrow uppercase tracking-wider font-semibold py-2.5 px-6 rounded-full hover:opacity-90 disabled:opacity-50 transition-opacity cursor-pointer shadow-xs"
+            >
+              {isSendingPasswordSetup
+                ? 'Sending...'
+                : passwordSetupSent
+                  ? 'Resend Setup Email'
+                  : 'Send Password Setup Email'}
+            </button>
+          </div>
+        ) : (
         <form onSubmit={handleUpdatePassword} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
@@ -735,6 +786,7 @@ function SecurityTab(
               <input
                 id="curr-pass"
                 type={showPasswords ? 'text' : 'password'}
+                required
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 placeholder="••••••••"
@@ -793,6 +845,7 @@ function SecurityTab(
             </button>
           </div>
         </form>
+        )}
       </div>
 
       {/* Session & Device Controls */}

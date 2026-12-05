@@ -27,6 +27,7 @@ export interface UserProfile {
   preferredLanguages?: string[];
   role: UserRole;
   isEmailVerified: boolean;
+  hasPassword?: boolean;
   isPrivateAccount?: boolean;
   listeningActivityPrivacy?: "FRIENDS_ONLY" | "FOLLOWERS" | "OFF";
   libraryPrivacy?: "PUBLIC" | "FOLLOWERS_ONLY" | "PRIVATE";

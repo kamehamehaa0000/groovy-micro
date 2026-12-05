@@ -287,6 +287,8 @@ export const SERVER_APPLIED_COMMANDS: readonly PlayerCommandType[] = [
   "PAUSE",
   "SEEK",
   "STOP",
+  "SET_SHUFFLE",
+  "SET_REPEAT",
   "PLAY_TRACK",
 ];
 
@@ -334,7 +336,8 @@ export type PlayerCommandFailure =
   | "NO_SESSION"
   | "NO_SPEAKER"
   | "IS_SPEAKER"
-  | "SPEAKER_OFFLINE";
+  | "SPEAKER_OFFLINE"
+  | "TRACK_UNAVAILABLE";
 
 export interface PlayerCommandResult {
   ok: boolean;

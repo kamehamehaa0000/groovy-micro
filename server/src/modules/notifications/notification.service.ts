@@ -8,7 +8,8 @@ import {
   type NewNotification,
   type NotificationPreference,
 } from "../../db/schema";
-import { redis } from "../../index";
+import { redis } from "../../db/redis";
+import { cacheKeys } from "../../lib/cache/keys";
 import type {
   CreateNotificationInput,
   GetNotificationsQuery,
@@ -17,13 +18,38 @@ import type {
   UpdateNotificationPreferences,
 } from "./notification.schemas";
 
+const UNREAD_CACHE_TTL_SEC = 86400 * 7;
+
+const INCR_UNREAD_IF_EXISTS_LUA = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
+  local val = redis.call("INCR", KEYS[1])
+  redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+  return val
+end
+return nil
+`;
+
+const DECR_UNREAD_IF_EXISTS_LUA = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
+  local val = tonumber(redis.call("DECR", KEYS[1])) or 0
+  if val < 0 then
+    val = 0
+    redis.call("SET", KEYS[1], "0", "EX", tonumber(ARGV[1]))
+  else
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+  end
+  return val
+end
+return nil
+`;
+
 export class NotificationService {
   private getUnreadCacheKey(userId: string): string {
-    return `notifications:unread:${userId}`;
+    return cacheKeys.notifications.unread(userId);
   }
 
   private getChannelKey(userId: string): string {
-    return `notifications:events:${userId}`;
+    return cacheKeys.notifications.events(userId);
   }
 
   /**
@@ -38,28 +64,12 @@ export class NotificationService {
   }
 
   /**
-   * Creates a single notification, increments Redis unread counter, and publishes real-time event.
+   * Creates a single notification, updates Redis unread counter if warm, and publishes real-time event.
    */
   async createNotification(
     input: CreateNotificationInput
   ): Promise<NotificationResponseItem> {
-    // 1. Check user's notification preferences if applicable
-    if (
-      input.type === "ARTIST_RELEASE" ||
-      input.type === "JAM_INVITE" ||
-      input.type === "FOLLOW_REQUEST" ||
-      input.type === "NEW_FOLLOWER"
-    ) {
-      const prefs = await this.getPreferences(input.recipientId);
-      if (input.type === "ARTIST_RELEASE" && !prefs.emailReleases && !prefs.pushSocial) {
-        // If user disabled all release notifications, still allow or skip depending on rules
-      }
-      if (input.type === "JAM_INVITE" && !prefs.pushJams) {
-        // user muted jam invites
-      }
-    }
-
-    // 2. Insert notification into PostgreSQL
+    // 1. Insert notification into PostgreSQL
     const [inserted] = await db
       .insert(notifications)
       .values({
@@ -74,16 +84,15 @@ export class NotificationService {
       })
       .returning();
 
-    // 3. Increment Redis unread count (O(1))
+    // 2. Increment cached Redis unread count only if already cached (prevents 0->1 drift after TTL expiry)
     try {
       const cacheKey = this.getUnreadCacheKey(input.recipientId);
-      await redis.incr(cacheKey);
-      await redis.expire(cacheKey, 86400 * 7); // 7-day TTL
+      await redis.eval(INCR_UNREAD_IF_EXISTS_LUA, 1, cacheKey, String(UNREAD_CACHE_TTL_SEC));
     } catch (err) {
       console.warn("[NotificationService] Redis unread count increment failed:", err);
     }
 
-    // 4. Fetch actor info if available for immediate display
+    // 3. Fetch actor info if available for immediate display
     let actor = null;
     if (inserted.actorId) {
       const [actorRow] = await db
@@ -113,7 +122,7 @@ export class NotificationService {
       createdAt: inserted.createdAt.toISOString(),
     };
 
-    // 5. Publish real-time event to user's personal channel
+    // 4. Publish real-time event to user's personal channel
     await this.publishEvent(input.recipientId, {
       type: "NOTIFICATION_CREATED",
       notification: responseItem,
@@ -123,14 +132,15 @@ export class NotificationService {
   }
 
   /**
-   * Bulk creates notifications (e.g. outbox fan-out when an artist drops an album).
+   * Bulk creates notifications (e.g. outbox fan-out when an artist drops an album)
+   * and pushes live events to connected recipients via Redis Pub/Sub.
    */
   async bulkCreateNotifications(
     inputs: CreateNotificationInput[]
   ): Promise<number> {
     if (inputs.length === 0) return 0;
 
-    // Batch insert into PostgreSQL
+    // 1. Batch insert into PostgreSQL returning generated IDs & timestamps
     const values: NewNotification[] = inputs.map((item) => ({
       recipientId: item.recipientId,
       actorId: item.actorId || null,
@@ -142,22 +152,75 @@ export class NotificationService {
       metadata: item.metadata || null,
     }));
 
-    await db.insert(notifications).values(values);
+    const insertedRows = await db.insert(notifications).values(values).returning();
 
-    // Invalidate / update Redis counters in background pipeline
+    // 2. Batch-load unique actor metadata (single query)
+    const uniqueActorIds = Array.from(
+      new Set(
+        insertedRows
+          .map((row) => row.actorId)
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+    const actorMap = new Map<
+      string,
+      { id: string; displayName: string; avatarUrl: string | null }
+    >();
+    if (uniqueActorIds.length > 0) {
+      const actorRows = await db
+        .select({
+          id: users.id,
+          displayName: users.displayName,
+          avatarUrl: users.avatarUrl,
+        })
+        .from(users)
+        .where(inArray(users.id, uniqueActorIds));
+      for (const a of actorRows) {
+        actorMap.set(a.id, a);
+      }
+    }
+
+    // 3. Pipeline safe counter updates (INCR only if warm) + live Pub/Sub pushes
     try {
       const pipeline = redis.pipeline();
-      for (const item of inputs) {
-        const cacheKey = this.getUnreadCacheKey(item.recipientId);
-        pipeline.incr(cacheKey);
-        pipeline.expire(cacheKey, 86400 * 7);
+      for (const row of insertedRows) {
+        const cacheKey = this.getUnreadCacheKey(row.recipientId);
+        pipeline.eval(
+          INCR_UNREAD_IF_EXISTS_LUA,
+          1,
+          cacheKey,
+          String(UNREAD_CACHE_TTL_SEC)
+        );
+
+        const responseItem: NotificationResponseItem = {
+          id: row.id,
+          recipientId: row.recipientId,
+          actor: row.actorId ? actorMap.get(row.actorId) ?? null : null,
+          type: row.type,
+          entityType: row.entityType,
+          entityId: row.entityId,
+          title: row.title,
+          body: row.body,
+          metadata: row.metadata,
+          isRead: row.isRead,
+          readAt: row.readAt ? row.readAt.toISOString() : null,
+          createdAt: row.createdAt.toISOString(),
+        };
+
+        pipeline.publish(
+          this.getChannelKey(row.recipientId),
+          JSON.stringify({
+            type: "NOTIFICATION_CREATED",
+            notification: responseItem,
+          })
+        );
       }
       await pipeline.exec();
     } catch (err) {
-      console.warn("[NotificationService] Redis bulk unread count update failed:", err);
+      console.warn("[NotificationService] Redis bulk counter/publish failed:", err);
     }
 
-    return inputs.length;
+    return insertedRows.length;
   }
 
   /**
@@ -318,10 +381,12 @@ export class NotificationService {
     if (updated) {
       try {
         const cacheKey = this.getUnreadCacheKey(userId);
-        const newCount = await redis.decr(cacheKey);
-        if (newCount < 0) {
-          await redis.set(cacheKey, "0");
-        }
+        await redis.eval(
+          DECR_UNREAD_IF_EXISTS_LUA,
+          1,
+          cacheKey,
+          String(UNREAD_CACHE_TTL_SEC)
+        );
       } catch (err) {
         console.warn("[NotificationService] Redis decr failed:", err);
       }
@@ -356,7 +421,7 @@ export class NotificationService {
 
     try {
       const cacheKey = this.getUnreadCacheKey(userId);
-      await redis.set(cacheKey, "0");
+      await redis.set(cacheKey, "0", "EX", UNREAD_CACHE_TTL_SEC);
     } catch (err) {
       console.warn("[NotificationService] Redis reset unread failed:", err);
     }

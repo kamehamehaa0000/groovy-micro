@@ -27,6 +27,7 @@ import {
   initTranscodeEventsSubscriber,
   closeTranscodeEventsSubscriber,
 } from './lib/queue/transcode.events'
+import { closeSsePubSubHub } from './lib/sse/pubsub-hub'
 import {
   subscriptionsRoutes,
   adminSubscriptionsRoutes,
@@ -213,6 +214,7 @@ export async function bootstrap(
     stopOutboxRelay()
     stopPlayCountFlushTimer()
     await closeTranscodeEventsSubscriber()
+    await closeSsePubSubHub()
   })
 
   // 5. Start Server (if listen enabled)
@@ -246,6 +248,7 @@ for (const signal of signals) {
       await app.close()
       await closeReleaseQueue()
       await closeTranscodeEventsSubscriber()
+      await closeSsePubSubHub()
       await closeTranscodeQueue()
       await redis.quit()
       await pgClient.end()

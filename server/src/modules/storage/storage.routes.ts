@@ -1,6 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { eq } from 'drizzle-orm'
 import { db } from '../../db'
+import { redis } from '../../db/redis'
+import { cacheKeys } from '../../lib/cache/keys'
 import { artistProfiles, playlists, songs, albums } from '../../db/schema'
 
 const UUID_REGEX =
@@ -542,8 +544,14 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
         })
       }
 
-      const { category, resourceId, mimeType, fileExtension, fileSizeBytes } =
-        parseResult.data
+      const {
+        category,
+        resourceId,
+        mimeType,
+        fileExtension,
+        fileSizeBytes,
+        scope,
+      } = parseResult.data
       const user = request.user
 
       // The token claim can lag behind a promotion, so artist upload gates resolve the
@@ -624,8 +632,36 @@ export const storageRoutes: FastifyPluginAsync = async (fastify) => {
             }
           }
 
-          if (role !== 'ARTIST' && role !== 'ADMIN') {
-            if (category === 'SONG_AUDIO_RAW') {
+          if (category === 'SONG_AUDIO_RAW') {
+            if (scope === 'GLOBAL') {
+              if (role !== 'ARTIST' && role !== 'ADMIN') {
+                return reply.status(403).send({
+                  statusCode: 403,
+                  error: 'Forbidden',
+                  message:
+                    'Artist or Admin privileges required for global catalog audio uploads',
+                })
+              }
+
+              // Bound uncommitted Studio raw audio presigns so compromised ARTIST
+              // accounts cannot dump unlimited orphaned objects into R2.
+              if (role === 'ARTIST') {
+                const maxPerWindow = process.env.NODE_ENV === 'test' ? 500 : 60
+                const rateKey = cacheKeys.storage.globalAudioPresignRate(user.id)
+                const currentCount = await redis.incr(rateKey)
+                if (currentCount === 1) {
+                  await redis.expire(rateKey, 600)
+                }
+                if (currentCount > maxPerWindow) {
+                  return reply.status(429).send({
+                    statusCode: 429,
+                    error: 'Too Many Requests',
+                    message:
+                      'Studio raw audio upload rate limit exceeded. Please wait before uploading more tracks.',
+                  })
+                }
+              }
+            } else {
               const quota = await storageService.getLockerQuota(user.id)
               if (quota.remainingSongs <= 0) {
                 return reply.status(403).send({
